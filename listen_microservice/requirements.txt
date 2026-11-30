@@ -3,3 +3,6 @@ faster-whisper
 pyaudio
 numpy
 webrtcvad
+scipy
+onnxruntime
+torch

@@ -1,255 +1,434 @@
-import os
-import time
-import numpy as np
-import pyaudio
-import webrtcvad
-import openwakeword
-import threading
-import queue
-from openwakeword.model import Model
-from faster_whisper import WhisperModel
+"""Core listen microservice orchestrator: wake word -> VAD -> Whisper STT."""
 
+from __future__ import annotations
+
+import logging
+import os
+import sys
+import time
 import warnings
+from collections import deque
+from typing import Any, Deque, Dict, Optional
+
+import numpy as np
+
 warnings.filterwarnings("ignore")
 os.environ["TRANSFORMERS_NO_ADVISORY_WARNINGS"] = "1"
-import logging
 logging.getLogger("transformers.tokenization_utils_base").setLevel(logging.ERROR)
 
-# --- Configuration ---
-# Fix model path for relative imports when called from main_app.py
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-WAKE_WORD_MODEL = os.path.join(BASE_DIR, "models/dhatri.onnx")
-WHISPER_MODELS_DIR = os.path.join(BASE_DIR, "models/")
+PROJECT_ROOT = os.path.dirname(BASE_DIR)
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
-WHISPER_MODEL_SIZE = "base.en" # Lightweight model so it doesn't melt the PC
+from listen_microservice.diagnostics import ListenDiagnostics  # noqa: E402
+from listen_microservice.speech_recorder import RecordingStatus, SpeechRecorder  # noqa: E402
+from listen_microservice.stream_manager import StreamManager  # noqa: E402
+from listen_microservice.transcriber import (  # noqa: E402
+    Transcriber,
+    clean_transcribed_prompt,
+)
+from listen_microservice.wake_word_detector import (  # noqa: E402
+    AudioConditioner,
+    WakeWordDetector,
+    compute_rms,
+)
+
+# --- Default Configuration Constants ---
+WAKE_WORD_MODEL = os.path.join(BASE_DIR, "models", "dhatri.onnx")
+WHISPER_MODELS_DIR = os.path.join(BASE_DIR, "models")
+WHISPER_MODEL_SIZE = "base.en"
+
 SAMPLE_RATE = 16000
-CHUNK_SIZE = 1280 # 80ms chunk for 16kHz
-VAD_FRAME_MS = 30 # WebRTC VAD needs 10, 20, or 30ms frames
+CHUNK_SIZE = 1280  # 80ms chunk at 16kHz
+VAD_FRAME_MS = 30  # WebRTC VAD requires 10, 20, or 30ms frames
 VAD_CHUNK_SIZE = int(SAMPLE_RATE * VAD_FRAME_MS / 1000)
-SILENCE_DURATION_THRESHOLD = 1.2 # Stop recording after 1.2 seconds of silence
-WAIT_FOR_SPEECH_THRESHOLD = 2.5 # Wait 2.5 seconds for user to start speaking
-MAX_RECORDING_SECONDS = 30.0 # High cap: allows speaking up to 30 seconds for long prompts
-MIN_SPEECH_RMS = 250.0 # Ignore VAD speech detection if volume is below this noise floor
 
-# --- Audio Gain & Wake Word Tuning ---
-WAKE_WORD_THRESHOLD = 0.3 # Lowered from 0.5 — laptop mics produce quieter audio
-GAIN_TARGET_RMS = 3000 # Target RMS level for normalization (int16 range: 0-32768)
-GAIN_MAX_FACTOR = 10.0 # Cap gain to avoid amplifying silence into noise
+SILENCE_DURATION_THRESHOLD = 1.4
+WAIT_FOR_SPEECH_THRESHOLD = 2.5
+MAX_RECORDING_SECONDS = 30.0
+MIN_SPEECH_RMS = 180.0
 
-# Number of recent wake word chunks to keep as a pre-buffer so the first
-# word of a command isn't clipped after wake word detection.
-PRE_DETECTION_BUFFER_CHUNKS = 5 # ~400ms of audio at 80ms/chunk
+WAKE_WORD_THRESHOLD = 0.3
+PRE_DETECTION_BUFFER_CHUNKS = 5  # ~400ms rolling pre-buffer at 80ms/chunk
 
-def setup_vad():
-    vad = webrtcvad.Vad()
-    vad.set_mode(2) # Mode 2 + RMS threshold filters out mic noise & static effectively
-    return vad
+__all__ = [
+    "clean_transcribed_prompt",
+    "listen_worker",
+    "SAMPLE_RATE",
+    "CHUNK_SIZE",
+    "VAD_FRAME_MS",
+    "VAD_CHUNK_SIZE",
+    "SILENCE_DURATION_THRESHOLD",
+    "WAIT_FOR_SPEECH_THRESHOLD",
+    "MAX_RECORDING_SECONDS",
+    "MIN_SPEECH_RMS",
+    "WAKE_WORD_THRESHOLD",
+]
 
-def normalize_audio_gain(audio_np):
-    """Normalize audio to a consistent RMS level to compensate for quiet laptop mics."""
-    rms = np.sqrt(np.mean(np.square(audio_np.astype(np.float32))))
-    if rms < 1.0:
-        return audio_np # Pure silence, don't amplify
-    gain = min(GAIN_TARGET_RMS / rms, GAIN_MAX_FACTOR)
-    if gain > 1.0:
-        amplified = (audio_np.astype(np.float32) * gain)
-        amplified = np.clip(amplified, -32768, 32767)
-        return amplified.astype(np.int16)
-    return audio_np
 
-whisper_model = None
-
-def load_whisper_bg():
-    global whisper_model
-    # download_root ensures the model is saved and loaded directly from the models folder
-    # Reverting to CPU because cublas64_12.dll (CUDA 12) is not installed on this system.
-    whisper_model = WhisperModel(WHISPER_MODEL_SIZE, device="cpu", compute_type="int8", download_root=WHISPER_MODELS_DIR)
-    print("\n[System] Whisper AI Model finished loading in the background!", flush=True)
-
-def transcribe_audio(audio_data):
-    global whisper_model
-    if whisper_model is None:
-        print("\nWaiting for Whisper AI to finish loading...", flush=True)
-        while whisper_model is None:
-            time.sleep(0.1)
-            
-    print("\nTranscribing...", flush=True)
-    # Convert raw audio bytes to float32 numpy array
-    audio_np = np.frombuffer(b''.join(audio_data), dtype=np.int16).astype(np.float32) / 32768.0
-    
-    # beam_size=1 (greedy decoding) makes it significantly faster on CPU
-    segments, info = whisper_model.transcribe(audio_np, beam_size=1, language="en", condition_on_previous_text=False)
-        
-    transcribed_text = ""
-    for segment in segments:
-        if segment.no_speech_prob > 0.85:
-            continue
-        transcribed_text += segment.text + " "
-        
-    final_text = transcribed_text.strip()
-    
-    # Filter common whisper hallucinations
-    hallucinations = ["you", "you.", "you!", "thanks for watching.", "thanks for watching!", "thanks for watching", "thank you.", "thank you"]
-    if final_text.lower().strip() in hallucinations or not final_text:
-        print(" [Filtered background noise hallucination]", flush=True)
-        return ""
-        
-    print(f"[YOU]: {final_text}", flush=True)
-    return final_text
-
-def listen_worker(shutdown_event=None, state_queue=None):
-    print("Initializing listen microservice...", flush=True)
-    
-    # Initialize Faster Whisper in the background
-    print("Starting background load of Whisper AI (CPU)...", flush=True)
-    threading.Thread(target=load_whisper_bg, daemon=True).start()
-    
-    # Initialize OpenWakeWord
-    print(f"Loading wake word model: {WAKE_WORD_MODEL}", flush=True)
-    if not os.path.exists(WAKE_WORD_MODEL):
-        print(f"\n[WARNING]: Custom wake word model not found at {WAKE_WORD_MODEL}")
-        print("[WARNING]: Falling back to the default 'alexa' wake word so the app can run.")
-        print("[WARNING]: You must say 'Alexa' to trigger the system for now!\n", flush=True)
-        owwModel = Model(wakeword_models=["alexa"])
-    else:
-        owwModel = Model(wakeword_models=[WAKE_WORD_MODEL], inference_framework="onnx")
-    
-    # Setup VAD
-    vad = setup_vad()
-    
-    # Initialize PyAudio
-    audio = pyaudio.PyAudio()
-    stream = audio.open(format=pyaudio.paInt16,
-                        channels=1,
-                        rate=SAMPLE_RATE,
-                        input=True,
-                        frames_per_buffer=CHUNK_SIZE)
-    
-    # Rolling buffer to keep recent audio chunks before wake word detection
-    # so the beginning of a command spoken right after the wake word isn't lost
-    from collections import deque
-    pre_buffer = deque(maxlen=PRE_DETECTION_BUFFER_CHUNKS)
-
-    print("\n=======================================================")
-    if not os.path.exists(WAKE_WORD_MODEL):
-        print(" Listening for wake word: 'ALEXA' (Fallback)")
-    else:
-        print(" Listening for wake word: 'DHATRI'")
-    print("=======================================================\n", flush=True)
-    
-    state = "WAKEWORD" # States: WAKEWORD, RECORDING, PROCESSING
-    if state_queue: state_queue.put({"type": "STATE", "value": state})
-    
-    recorded_audio = []
-    silence_frames = 0
-    max_silence_frames = int((SILENCE_DURATION_THRESHOLD * 1000) / VAD_FRAME_MS)
-
+def _emit(
+    state_queue: Any, msg_type: str, value: Any, **extra: Any
+) -> None:
+    """Push a message onto state_queue with backpressure dropping for high-rate metrics."""
+    if state_queue is None:
+        return
+    if msg_type in ("RMS", "DIAG"):
+        try:
+            if state_queue.qsize() > 50:
+                return
+        except Exception:
+            pass
+    payload: Dict[str, Any] = {"type": msg_type, "value": value}
+    if extra:
+        payload.update(extra)
     try:
-        while True:
-            if shutdown_event and shutdown_event.is_set():
-                break
+        state_queue.put(payload)
+    except Exception:
+        pass
 
-            if state == "WAKEWORD":
-                try:
-                    chunk = stream.read(CHUNK_SIZE, exception_on_overflow=False)
-                except IOError as e:
-                    print(f"[Listen] Audio stream error, recovering: {e}", flush=True)
-                    try:
-                        stream.stop_stream()
-                        stream.start_stream()
-                    except Exception:
-                        pass
-                    continue
-                
-                audio_np = np.frombuffer(chunk, dtype=np.int16)
-                
-                # Normalize gain for quiet laptop mics before feeding to wake word model
-                audio_np_normalized = normalize_audio_gain(audio_np)
-                
-                # Keep chunk in rolling pre-buffer for seamless transition to recording
-                pre_buffer.append(chunk)
-                
-                prediction = owwModel.predict(audio_np_normalized)
-                
-                for mdl, score in prediction.items():
-                    # Debug feedback for scores above 0.08 to help user test pronunciation
-                    if score > 0.08 and score <= WAKE_WORD_THRESHOLD:
-                        print(f"[WakeWord Debug] Hear speech! '{mdl}' confidence: {score:.2f} (Needs > {WAKE_WORD_THRESHOLD:.2f})", flush=True)
 
-                    if score > WAKE_WORD_THRESHOLD: 
-                        print(f"\n*** Wake Word Detected! ({mdl}: {score:.2f}) ***")
-                        print("Listening to your command...")
-                        state = "RECORDING"
-                        if state_queue: state_queue.put({"type": "STATE", "value": state})
-                        
-                        # Seed recorded_audio with pre-buffer to preserve speech
-                        # that started right as the wake word ended
-                        recorded_audio = list(pre_buffer)
-                        pre_buffer.clear()
-                        silence_frames = 0
-                        has_started_speaking = False
+def _await_transcription(
+    future: Any,
+    stream_manager: StreamManager,
+    shutdown_event: Any,
+    timeout_sec: float,
+) -> tuple[str, bool, bool]:
+    """Wait for transcription future while draining mic stream to avoid overflow."""
+    deadline = time.monotonic() + timeout_sec
+    while not future.done():
+        if shutdown_event and shutdown_event.is_set():
+            return "", False, False
+        if time.monotonic() >= deadline:
+            return "", True, True
+        stream_manager.drain()
+        time.sleep(0.05)
+    text, was_err = future.result()
+    return text, was_err, False
+
+
+def _handle_post_mute_resync(
+    stream_manager: StreamManager,
+    conditioner: AudioConditioner,
+    detector: WakeWordDetector,
+    pre_buffer: Deque[bytes],
+) -> None:
+    """Reset buffers cleanly when echo-mute ends so stale audio does not false-trigger."""
+    stream_manager.drain()
+    conditioner.reset()
+    detector.flush()
+    pre_buffer.clear()
+
+
+class _ListenPipeline:
+    """Internal stateful coordinator backing listen_worker()."""
+
+    def __init__(
+        self,
+        shutdown_event: Any,
+        state_queue: Any,
+        mute_event: Any,
+        input_device_index: Optional[int],
+        wake_word_threshold: Optional[float],
+        silence_threshold: Optional[float],
+        min_speech_rms: Optional[float],
+        options: Dict[str, Any],
+    ) -> None:
+        self.shutdown_event = shutdown_event
+        self.state_queue = state_queue
+        self.mute_event = mute_event
+        self.options = options
+
+        active_ww_thresh = (
+            float(wake_word_threshold)
+            if wake_word_threshold is not None
+            else WAKE_WORD_THRESHOLD
+        )
+        active_silence = (
+            float(silence_threshold)
+            if silence_threshold is not None
+            else SILENCE_DURATION_THRESHOLD
+        )
+        active_min_rms = (
+            float(min_speech_rms) if min_speech_rms is not None else MIN_SPEECH_RMS
+        )
+
+        self.barge_in_enabled = bool(options.get("barge_in_enabled", False))
+        self.transcription_timeout_sec = float(
+            options.get("transcription_timeout_sec", 10.0)
+        )
+
+        self.diagnostics = ListenDiagnostics(
+            effective_wake_threshold=active_ww_thresh,
+        )
+
+        def on_event(msg_type: str, value: str) -> None:
+            _emit(self.state_queue, msg_type, value)
+
+        self.conditioner = AudioConditioner(
+            sample_rate=SAMPLE_RATE,
+            enabled=bool(options.get("enable_dc_blocker", True)),
+        )
+        self.detector = WakeWordDetector(
+            model_spec=options.get("wake_word_model") or WAKE_WORD_MODEL,
+            models_dir=WHISPER_MODELS_DIR,
+            threshold=active_ww_thresh,
+            vad_threshold=float(options.get("wake_word_vad_threshold", 0.0)),
+            patience_frames=int(options.get("wake_word_patience", 2)),
+            cooldown_sec=float(options.get("wake_word_cooldown_sec", 1.5)),
+            phantom_auto_raise=bool(options.get("phantom_trigger_auto_raise", True)),
+            verifier_path=options.get("wake_word_verifier_path"),
+        )
+        self.diagnostics.wake_word_model = self.detector.active_model_name
+        if self.detector.init_warning:
+            _emit(self.state_queue, "WARN", self.detector.init_warning)
+
+        self.recorder = SpeechRecorder(
+            sample_rate=SAMPLE_RATE,
+            vad_frame_ms=VAD_FRAME_MS,
+            silence_threshold=active_silence,
+            wait_for_speech_threshold=WAIT_FOR_SPEECH_THRESHOLD,
+            max_recording_seconds=MAX_RECORDING_SECONDS,
+            min_speech_rms=active_min_rms,
+            adaptive_noise_floor=bool(options.get("adaptive_noise_floor", True)),
+            noise_floor_window_chunks=int(
+                options.get("noise_floor_window_chunks", 100)
+            ),
+        )
+
+        self.transcriber = Transcriber(
+            model_size=WHISPER_MODEL_SIZE,
+            models_dir=WHISPER_MODELS_DIR,
+            sample_rate=SAMPLE_RATE,
+            timeout_sec=self.transcription_timeout_sec,
+            wake_word_aliases=self.detector.get_wake_word_aliases(),
+            initial_prompt=f"{self.detector.active_model_name.replace('_', ' ').title()}.",
+            event_callback=on_event,
+        )
+        self.transcriber.load_model_async()
+
+        self.stream_manager = StreamManager(
+            sample_rate=SAMPLE_RATE,
+            chunk_size=CHUNK_SIZE,
+            requested_index=input_device_index,
+            requested_name=options.get("input_device_name"),
+            requested_host_api=options.get("input_device_host_api"),
+            max_reconnect_attempts=int(
+                options.get("max_stream_reconnect_attempts", 10)
+            ),
+            shutdown_event=shutdown_event,
+            event_callback=on_event,
+        )
+
+        self.pre_buffer: Deque[bytes] = deque(maxlen=PRE_DETECTION_BUFFER_CHUNKS)
+        self.state = "WAKEWORD"
+        self._was_muted = False
+        self._last_diag_emit = time.monotonic()
+
+    def _emit_state(self, new_state: str) -> None:
+        self.state = new_state
+        _emit(self.state_queue, "STATE", new_state)
+
+    def _maybe_emit_diagnostics(self) -> None:
+        now = time.monotonic()
+        if (now - self._last_diag_emit) < 5.0:
+            return
+        self._last_diag_emit = now
+        self.diagnostics.active_device_name = self.stream_manager.active_name
+        self.diagnostics.stream_reconnections = self.stream_manager.reconnect_count
+        self.diagnostics.ambient_noise_floor_rms = self.recorder.ambient_noise_floor
+        self.diagnostics.effective_wake_threshold = self.detector.effective_threshold
+        self.diagnostics.whisper_status = self.transcriber.status.value
+        _emit(self.state_queue, "DIAG", self.diagnostics.to_dict())
+
+    def _step_wakeword(self) -> bool:
+        """Process one 80ms frame in WAKEWORD state. Returns False if stream died."""
+        is_muted = bool(self.mute_event and self.mute_event.is_set())
+        if is_muted and not self.barge_in_enabled:
+            self.stream_manager.drain()
+            self.pre_buffer.clear()
+            self._was_muted = True
+            time.sleep(0.04)
+            return True
+
+        if self._was_muted:
+            _handle_post_mute_resync(
+                self.stream_manager,
+                self.conditioner,
+                self.detector,
+                self.pre_buffer,
+            )
+            self._was_muted = False
+
+        chunk = self.stream_manager.read_chunk(CHUNK_SIZE)
+        if chunk is None:
+            return False
+
+        audio_np = np.frombuffer(chunk, dtype=np.int16)
+        conditioned = self.conditioner.process(audio_np)
+        self.recorder.update_noise_floor(compute_rms(conditioned))
+        self.pre_buffer.append(chunk)
+
+        barge_in_thresh = (
+            max(self.detector.effective_threshold + 0.2, 0.55)
+            if is_muted
+            else None
+        )
+        hit = self.detector.feed_chunk(
+            conditioned, debug_log=True, threshold_override=barge_in_thresh
+        )
+        if hit is not None:
+            mdl, score = hit
+            self.diagnostics.wake_word_triggers += 1
+            print(f"\n*** Wake Word Detected! ({mdl}: {score:.2f}) ***")
+            print("Listening to your command...", flush=True)
+            self._emit_state("RECORDING")
+            self.recorder.start_recording(list(self.pre_buffer))
+            self.pre_buffer.clear()
+        else:
+            self._maybe_emit_diagnostics()
+        return True
+
+    def _step_recording(self) -> bool:
+        """Process one 30ms frame in RECORDING state. Returns False if stream died."""
+        if self.mute_event and self.mute_event.is_set() and not self.barge_in_enabled:
+            self.recorder.abort()
+            _handle_post_mute_resync(
+                self.stream_manager,
+                self.conditioner,
+                self.detector,
+                self.pre_buffer,
+            )
+            self._was_muted = True
+            self._emit_state("WAKEWORD")
+            return True
+
+        chunk = self.stream_manager.read_chunk(VAD_CHUNK_SIZE)
+        if chunk is None:
+            return False
+
+        audio_np = np.frombuffer(chunk, dtype=np.int16)
+        conditioned = self.conditioner.process(audio_np)
+        status, rms = self.recorder.feed_chunk(chunk, conditioned)
+        _emit(self.state_queue, "RMS", rms)
+
+        if status != RecordingStatus.RECORDING:
+            self._finish_recording()
+        return True
+
+    def _finish_recording(self) -> None:
+        chunks, discard_reason, duration_sec = self.recorder.finalize()
+        if discard_reason:
+            print(f"[Dhatri Listen] {discard_reason}", flush=True)
+            if "below noise floor" in discard_reason:
+                self.diagnostics.false_triggers += 1
+                _emit(self.state_queue, "WARN", discard_reason)
+                warn_boost = self.detector.record_outcome(was_empty=True)
+                if warn_boost:
+                    _emit(self.state_queue, "WARN", warn_boost)
+            self._reset_to_wakeword()
+            return
+
+        print(f"Processing command (recorded {duration_sec:.1f}s)...", flush=True)
+        self._emit_state("PROCESSING")
+        started = time.monotonic()
+        future = self.transcriber.start_transcription(chunks)
+        text, was_err, timed_out = _await_transcription(
+            future,
+            self.stream_manager,
+            self.shutdown_event,
+            self.transcription_timeout_sec,
+        )
+        latency_ms = (time.monotonic() - started) * 1000.0
+
+        if timed_out:
+            warn_msg = (
+                f"Transcription timed out after {self.transcription_timeout_sec:.0f}s "
+                f"(audio was {duration_sec:.1f}s)."
+            )
+            print(f"[Dhatri Listen] {warn_msg}", flush=True)
+            _emit(self.state_queue, "WARN", warn_msg)
+
+        self.diagnostics.record_transcription(
+            success=bool(text), latency_ms=latency_ms, timed_out=timed_out
+        )
+        if text:
+            self.detector.record_outcome(was_empty=False)
+            _emit(self.state_queue, "TEXT", text)
+        else:
+            self.diagnostics.false_triggers += 1
+            warn_boost = self.detector.record_outcome(was_empty=True)
+            if warn_boost:
+                _emit(self.state_queue, "WARN", warn_boost)
+            if duration_sec > 1.5 and not was_err:
+                _emit(
+                    self.state_queue,
+                    "MISSED",
+                    "empty_transcription",
+                    recording_duration=round(duration_sec, 1),
+                )
+
+        self._reset_to_wakeword()
+
+    def _reset_to_wakeword(self) -> None:
+        self.detector.start_cooldown()
+        self.detector.flush()
+        self.stream_manager.drain()
+        self.conditioner.reset()
+        self.pre_buffer.clear()
+        self._emit_state("WAKEWORD")
+
+    def run(self) -> None:
+        """Open audio stream and execute the listen loop until shutdown or fatal mic loss."""
+        if not self.stream_manager.open_stream():
+            if not self.stream_manager.reconnect():
+                return
+
+        self.diagnostics.active_device_name = self.stream_manager.active_name
+        print("\n=======================================================")
+        print(f" Listening for wake word: '{self.detector.active_model_display}'")
+        print("=======================================================\n", flush=True)
+        self._emit_state("WAKEWORD")
+
+        try:
+            while not (self.shutdown_event and self.shutdown_event.is_set()):
+                if self.state == "WAKEWORD":
+                    if not self._step_wakeword():
                         break
-                        
-            elif state == "RECORDING":
-                try:
-                    chunk = stream.read(VAD_CHUNK_SIZE, exception_on_overflow=False)
-                except IOError as e:
-                    print(f"[Listen] Audio stream error during recording: {e}", flush=True)
-                    continue
-                recorded_audio.append(chunk)
-                
-                audio_np = np.frombuffer(chunk, dtype=np.int16)
-                # Calculate RMS volume level
-                rms = float(np.sqrt(np.mean(np.square(audio_np.astype(np.float32)))))
-                
-                if state_queue:
-                    state_queue.put({"type": "RMS", "value": rms})
-                
-                try:
-                    # Speech requires BOTH WebRTC VAD = True AND volume > MIN_SPEECH_RMS noise floor
-                    raw_vad_speech = vad.is_speech(chunk, SAMPLE_RATE)
-                    is_speech = raw_vad_speech and (rms >= MIN_SPEECH_RMS)
-                    
-                    if not is_speech:
-                        silence_frames += 1
-                    else:
-                        has_started_speaking = True
-                        silence_frames = 0
-                except Exception as e:
-                    pass
-                    
-                current_threshold_frames = int((SILENCE_DURATION_THRESHOLD * 1000) / VAD_FRAME_MS) if has_started_speaking else int((WAIT_FOR_SPEECH_THRESHOLD * 1000) / VAD_FRAME_MS)
-                
-                # Total time recorded in seconds
-                recording_time_sec = (len(recorded_audio) * VAD_FRAME_MS) / 1000.0
+                elif self.state == "RECORDING":
+                    if not self._step_recording():
+                        break
+        except KeyboardInterrupt:
+            print("\nStopping...")
+        finally:
+            self.transcriber.shutdown()
+            self.stream_manager.close()
 
-                # Transition to processing if silence threshold is reached OR max duration exceeded
-                if silence_frames > current_threshold_frames or recording_time_sec >= MAX_RECORDING_SECONDS:
-                    print(f"Processing command (recorded {recording_time_sec:.1f}s)...", flush=True)
-                    state = "PROCESSING"
-                    if state_queue: state_queue.put({"type": "STATE", "value": state})
-                    
-                    final_text = transcribe_audio(recorded_audio)
-                    if state_queue and final_text:
-                        state_queue.put({"type": "TEXT", "value": final_text})
-                    
-                    state = "WAKEWORD"
-                    if state_queue: state_queue.put({"type": "STATE", "value": state})
-                    silence_frames = 0
-                    recorded_audio = []
-                    pre_buffer.clear()
-                    try:
-                        stream.read(stream.get_read_available(), exception_on_overflow=False)
-                    except IOError:
-                        pass
-                    owwModel.reset()
-                    
-    except KeyboardInterrupt:
-        print("\nStopping...")
-    finally:
-        stream.stop_stream()
-        stream.close()
-        audio.terminate()
+
+def listen_worker(
+    shutdown_event=None,
+    state_queue=None,
+    mute_event=None,
+    input_device_index=None,
+    wake_word_threshold=None,
+    silence_threshold=None,
+    min_speech_rms=None,
+    **options: Any,
+) -> None:
+    """Entry point for running the listen microservice in a worker thread or standalone."""
+    print("Initializing listen microservice...", flush=True)
+    pipeline = _ListenPipeline(
+        shutdown_event=shutdown_event,
+        state_queue=state_queue,
+        mute_event=mute_event,
+        input_device_index=input_device_index,
+        wake_word_threshold=wake_word_threshold,
+        silence_threshold=silence_threshold,
+        min_speech_rms=min_speech_rms,
+        options=options,
+    )
+    pipeline.run()
+
 
 if __name__ == "__main__":
     listen_worker()
