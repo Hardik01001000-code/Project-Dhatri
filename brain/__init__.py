@@ -1,3 +1,19 @@
-from .core import process_prompt
+"""Brain package for Project Dhatri."""
 
-__all__ = ["process_prompt"]
+from brain.core import (
+    DhatriEngine,
+    classify_query,
+    clear_conversation,
+    get_engine,
+    process_prompt,
+    process_prompt_stream,
+)
+
+__all__ = [
+    "process_prompt",
+    "process_prompt_stream",
+    "clear_conversation",
+    "get_engine",
+    "DhatriEngine",
+    "classify_query",
+]
