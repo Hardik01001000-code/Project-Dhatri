@@ -4,31 +4,43 @@ __pycache__/
 *.py[cod]
 *$py.class
 .env
+config.json
 .pytest_cache/
 .coverage
 htmlcov/
 
-# AI and local system caches
+# AI, vector stores, and local runtime caches
 embeddings_cache/
+brain/data/
+brain/profile.json
+brain/learnings.json
+*.db
+*.sqlite
+*.sqlite3
+vision_microservice/vision_memory.db
 
 # Large Model weights and checkpoints
 listen_microservice/models/
 speak_microservice/checkpoints_v2/
+vision_microservice/models/*.ts
 *.pth
 *.pt
 *.bin
 *.onnx
 *.safetensors
 *.h5
+*.pkl
 
 # IDEs
 .idea/
 .vscode/
 *.swp
 
-# Personal data — NEVER commit these
+# Personal data & runtime media — NEVER commit these
 vision_microservice/known_faces/
 vision_microservice/unknown_faces/
+listen_microservice/user_samples/
+speak_microservice/output/
 
 # Audio recordings
 *.wav
