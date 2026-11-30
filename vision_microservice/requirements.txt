@@ -2,6 +2,10 @@ fastapi
 uvicorn
 opencv-python
 ultralytics
-face_recognition
+onnxruntime
+pillow
+scipy
 numpy
-sse-starlette
+ftfy
+wcwidth
+clip @ git+https://github.com/ultralytics/CLIP.git

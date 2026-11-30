@@ -1,288 +1,1170 @@
 # -*- coding: utf-8 -*-
-"""
-===================================================================================
-  Dhatri Vision Microservice — main_vision_service.py
-===================================================================================
+"""Dhatri Vision Microservice orchestrating CameraManager, YOLO26/YOLOE-26, and ArcFace."""
 
-  This is the core vision service for the Dhatri AI assistant. It provides:
+from __future__ import annotations
 
-    1. Real-time webcam capture
-    2. Object detection using YOLO v11
-    3. Face recognition using dlib (via the face_recognition library)
-    4. A FastAPI server that streams detection results via SSE (Server-Sent Events)
-    5. An optional local GUI window for live visual feedback
-
-  Architecture Overview:
-  ─────────────────────
-  The service uses a decoupled multi-threaded architecture:
-
-    [Camera Thread]  ──frames──►  [Inference Thread]  ──results──►  [FastAPI SSE]
-          │                              │
-          └──frames──► [Display Queue] ──► [Main GUI Thread (optional)]
-
-  - Camera Thread:    Grabs raw frames from the webcam at full speed
-  - Inference Thread: Runs YOLO + face_recognition on every Nth frame
-  - Main GUI Thread:  Renders annotated frames in a local OpenCV window
-  - FastAPI Server:   Exposes /stream (SSE) and /status (REST) endpoints
-
-  GPU Acceleration:
-  ─────────────────
-  - YOLO object detection uses NVIDIA GPU via PyTorch CUDA when available
-  - Face detection uses dlib's CNN model when dlib is compiled with CUDA support,
-    otherwise falls back to the faster (but less accurate) HOG model
-  - All GPU detection happens at startup with clear diagnostic logging
-
-===================================================================================
-"""
-
+import asyncio
+import json
 import os
+import queue
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 # ── Ultralytics Telemetry Suppression ────────────────────────────────────────
-# These environment variables MUST be set BEFORE importing ultralytics,
-# otherwise the library will attempt to phone home on every startup.
 os.environ["YOLO_VERBOSE"] = "False"
 os.environ["YOLO_SYNC"] = "False"
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(BASE_DIR)
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
 from ultralytics import settings
-settings.update({'sync': False})  # Disable Ultralytics analytics/sync
 
-from ultralytics import YOLO
+try:
+    settings.update({"sync": False})
+except Exception:
+    pass
+
 import cv2
-import face_recognition
 import numpy as np
-import time
-import json
-import threading
-import queue
-import sys
-from datetime import datetime
-
-from fastapi import FastAPI
-from fastapi.responses import StreamingResponse
-from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
-import asyncio
+from fastapi import Body, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from vision_microservice.camera_manager import CameraManager
+from vision_microservice.face_engine import FaceEngine, FaceInspectionResult
+from vision_microservice.object_engine import (
+    DEFAULT_OPEN_VOCAB_CLASSES,
+    ObjectDetection,
+    ObjectDetector,
+    is_yoloe_model,
+    preprocess_for_inference,
+    sanitize_open_vocab_classes,
+)
 
 
-# =============================================================================
-#  GPU DETECTION & DIAGNOSTICS
-# =============================================================================
-# We probe for NVIDIA GPU support at startup and store the results globally.
-# Two independent GPU paths exist:
-#   1. PyTorch CUDA  → used by YOLO for object detection
-#   2. dlib CUDA     → used by face_recognition for CNN-based face detection
-#
-# Both are optional — the system falls back to CPU gracefully.
-
-def detect_gpu_capabilities():
-    """Probes the system for GPU support and returns a diagnostics dict.
-
-    Returns a dict with keys:
-        - yolo_device:        int (GPU index) or "cpu"
-        - face_model:         "cnn" (GPU) or "hog" (CPU)
-        - torch_cuda:         bool — whether PyTorch sees CUDA
-        - dlib_cuda:          bool — whether dlib was compiled with CUDA
-        - gpu_name:           str or None — human-readable GPU name
-        - gpu_vram_mb:        int or None — total VRAM in MB
-    """
-    result = {
+def detect_gpu_capabilities() -> Dict[str, Any]:
+    """Probe PyTorch CUDA and ONNXRuntime capabilities cleanly."""
+    result: Dict[str, Any] = {
         "yolo_device": "cpu",
-        "face_model": "hog",     # Default: CPU-based HOG face detector
+        "face_model": "scrfd+arcface_cpu",
         "torch_cuda": False,
         "dlib_cuda": False,
         "gpu_name": None,
         "gpu_vram_mb": None,
     }
 
-    # ── Step 1: Check PyTorch CUDA (for YOLO) ────────────────────────────
     try:
         import torch
+
         if torch.cuda.is_available() and torch.cuda.device_count() > 0:
-            # Smoke test: actually allocate a tensor on GPU to catch driver issues
             torch.tensor([1.0]).cuda()
+            props = torch.cuda.get_device_properties(0)
             result["torch_cuda"] = True
-            result["yolo_device"] = 0  # Ultralytics expects int 0 for first GPU
-
-            # Grab human-readable GPU info for the diagnostics banner
+            result["yolo_device"] = 0
             result["gpu_name"] = torch.cuda.get_device_name(0)
-            result["gpu_vram_mb"] = int(
-                torch.cuda.get_device_properties(0).total_mem / (1024 * 1024)
-            )
+            result["gpu_vram_mb"] = int(props.total_memory / (1024 * 1024))
     except Exception:
-        # Any failure (no torch, no driver, etc.) → stay on CPU
-        pass
-
-    # ── Step 2: Check dlib CUDA (for face_recognition CNN model) ─────────
-    try:
-        import dlib
-        # dlib exposes DLIB_USE_CUDA as a boolean if compiled with CUDA support
-        if getattr(dlib, "DLIB_USE_CUDA", False) and dlib.cuda.get_num_devices() > 0:
-            result["dlib_cuda"] = True
-            result["face_model"] = "cnn"  # Use CNN face detector (GPU-accelerated)
-    except Exception:
-        # dlib without CUDA, or dlib not installed — stay on HOG
         pass
 
     return result
 
 
-def print_gpu_diagnostics(gpu_info):
-    """Prints a clear startup banner showing GPU status.
-
-    This is the first thing a user sees in the terminal — it should
-    immediately tell them whether their NVIDIA GPU is being used.
-    Falls back to a plain ASCII banner if the terminal can't render Unicode.
-    """
+def print_gpu_diagnostics(gpu_info: Dict[str, Any]) -> None:
+    """Print startup hardware diagnostics banner with ASCII fallback."""
     try:
-        # ── Fancy Unicode banner (works on modern terminals) ─────────────
         divider = "=" * 62
         print(f"\n+{divider}+")
-        print(f"|  [*] DHATRI VISION -- GPU DIAGNOSTICS{' ' * 24}|")
+        print(f"|  [*] DHATRI VISION -- HARDWARE DIAGNOSTICS{' ' * 19}|")
         print(f"+{divider}+")
-
-        # GPU hardware info
         if gpu_info["gpu_name"]:
-            name = gpu_info["gpu_name"]
+            name = str(gpu_info["gpu_name"])
             vram = gpu_info["gpu_vram_mb"]
             print(f"|  GPU Found  : {name:<47}|")
-            print(f"|  VRAM       : {vram} MB{' ' * (44 - len(str(vram)))}|")
+            print(f"|  VRAM       : {str(vram) + ' MB':<47}|")
         else:
             print(f"|  GPU Found  : {'None detected':<47}|")
-
         print(f"+{divider}+")
-
-        # YOLO (PyTorch CUDA) status
-        if gpu_info["torch_cuda"]:
-            yolo_status = "[OK] NVIDIA GPU (PyTorch CUDA)"
-        else:
-            yolo_status = "[--] CPU only (PyTorch CUDA not available)"
-        print(f"|  YOLO       : {yolo_status:<47}|")
-
-        # Face recognition (dlib CUDA) status
-        if gpu_info["dlib_cuda"]:
-            face_status = "[OK] NVIDIA GPU (dlib CUDA CNN)"
-        else:
-            face_status = "[--] CPU (HOG model -- dlib CUDA not compiled)"
-        print(f"|  Face Detect: {face_status:<47}|")
-
-        print(f"+{divider}+")
-
-        # Overall verdict
-        if gpu_info["torch_cuda"] and gpu_info["dlib_cuda"]:
-            verdict = ">>> FULL GPU ACCELERATION ACTIVE <<<"
-        elif gpu_info["torch_cuda"]:
-            verdict = ">>> PARTIAL GPU -- YOLO on GPU, faces on CPU <<<"
-        else:
-            verdict = ">>> CPU ONLY -- install CUDA toolkit for GPU boost <<<"
-        print(f"|  {verdict:<60}|")
-
+        yolo_status = (
+            "[OK] NVIDIA GPU (PyTorch CUDA FP16)"
+            if gpu_info["torch_cuda"]
+            else "[--] CPU only (PyTorch CUDA unavailable)"
+        )
+        print(f"|  Object Det : {yolo_status:<47}|")
+        print(f"|  Face Recog : {'[OK] SCRFD-10GF + ArcFace-R50 (ONNX CPU)':<47}|")
         print(f"+{divider}+\n")
-
     except (UnicodeEncodeError, UnicodeDecodeError):
-        # ── ASCII fallback for terminals that can't handle Unicode ────────
-        print("\n" + "=" * 64)
-        print("  DHATRI VISION - GPU DIAGNOSTICS")
-        print("=" * 64)
-        gpu_name = gpu_info['gpu_name'] or 'None detected'
-        print(f"  GPU       : {gpu_name}")
-        if gpu_info['gpu_vram_mb']:
-            print(f"  VRAM      : {gpu_info['gpu_vram_mb']} MB")
-        print(f"  YOLO      : {'GPU (CUDA)' if gpu_info['torch_cuda'] else 'CPU'}")
-        print(f"  Face Det. : {'GPU (CNN)' if gpu_info['dlib_cuda'] else 'CPU (HOG)'}")
-        if gpu_info['torch_cuda'] and gpu_info['dlib_cuda']:
-            print("  Status    : FULL GPU ACCELERATION")
-        elif gpu_info['torch_cuda']:
-            print("  Status    : PARTIAL GPU (YOLO=GPU, Faces=CPU)")
-        else:
-            print("  Status    : CPU ONLY")
-        print("=" * 64 + "\n")
+        print(
+            f"[Dhatri Vision] GPU={gpu_info.get('gpu_name')} "
+            f"VRAM={gpu_info.get('gpu_vram_mb')}MB CUDA={gpu_info.get('torch_cuda')}"
+        )
 
 
-# ── Run GPU detection at module load time ────────────────────────────────────
-# This happens once, before any threads start. The results are stored globally
-# and referenced by all threads throughout the service's lifetime.
 GPU_INFO = detect_gpu_capabilities()
 print_gpu_diagnostics(GPU_INFO)
-
-# Extract the two key values used throughout the inference loop:
-SAFE_DEVICE = GPU_INFO["yolo_device"]      # int(0) for GPU, "cpu" for CPU
-FACE_DETECT_MODEL = GPU_INFO["face_model"] # "cnn" for GPU, "hog" for CPU
-
+SAFE_DEVICE = GPU_INFO["yolo_device"]
+FACE_DETECT_MODEL = GPU_INFO["face_model"]
 
 # =============================================================================
-#  CONFIGURATION CONSTANTS
+#  CONFIGURATION & DIRECTORIES
 # =============================================================================
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODELS_DIR = os.path.join(BASE_DIR, "models")
-YOLO_MODEL_PATH = os.path.join(MODELS_DIR, "yolo11s.pt")  # YOLOv11-small weights
-UNKNOWN_FACES_DIR = os.path.join(BASE_DIR, "unknown_faces")  # Auto-saved unknown face crops
-KNOWN_FACES_DIR = os.path.join(BASE_DIR, "known_faces")  # Reference images for recognition
+UNKNOWN_FACES_DIR = os.path.join(BASE_DIR, "unknown_faces")
+KNOWN_FACES_DIR = os.path.join(BASE_DIR, "known_faces")
+VISION_DB_PATH = os.path.join(BASE_DIR, "vision_memory.db")
 
-# How many frames to skip between inference runs.
-# Higher = less CPU/GPU load, lower = more responsive detection.
-INFERENCE_EVERY_N_FRAMES = 6
+INFERENCE_EVERY_N_FRAMES = 4
+FACE_MATCH_TOLERANCE = 0.6  # Legacy compatibility constant
 
-# Face distance tolerance for matching.
-# Lower values are stricter (fewer false positives, more false negatives).
-# 0.6 is the library default; 0.5 is strict; 0.7 is lenient.
-FACE_MATCH_TOLERANCE = 0.6
+ACTIVE_VISION_CONFIG: Dict[str, Any] = {
+    "camera_index": 0,
+    "capture_width": 1280,
+    "capture_height": 720,
+    "inference_frame_skip": INFERENCE_EVERY_N_FRAMES,
+    "yolo_model": "yoloe-26m-seg.pt",
+    "yolo_conf_threshold": 0.45,
+    "yolo_imgsz": 640,
+    "open_vocab_classes": list(DEFAULT_OPEN_VOCAB_CLASSES),
+    "face_similarity_threshold": 0.40,
+    "face_match_tolerance": FACE_MATCH_TOLERANCE,
+}
 
-# ── Ensure required directories exist ────────────────────────────────────────
 os.makedirs(MODELS_DIR, exist_ok=True)
 os.makedirs(UNKNOWN_FACES_DIR, exist_ok=True)
 os.makedirs(KNOWN_FACES_DIR, exist_ok=True)
 
-
 # =============================================================================
-#  GLOBAL SHARED STATE
+#  THREAD-SAFE GLOBAL STATE & QUEUES
 # =============================================================================
-# These variables are shared across threads. Access is synchronized via
-# threading.Event and threading.Lock to avoid race conditions.
 
-# The latest detection results, broadcast to SSE clients via /stream endpoint.
-latest_broadcast_data = {
-    "timestamp": time.time(),
-    "detected_objects": [],      # List of unique object class names (e.g., ["person", "laptop"])
-    "recognized_faces": [],      # List of recognized person names (e.g., ["Hardik"])
-    "unknown_faces_count": 0     # Count of faces detected but not recognized
+_state_lock = threading.Lock()
+_broadcast_seq = 0
+_status_callbacks: List[Callable[[str, str], None]] = []
+
+latest_broadcast_data: Dict[str, Any] = {
+    "timestamp": 0.0,
+    "status": "stopped",
+    "detected_objects": [],
+    "object_counts": {},
+    "object_details": [],
+    "recognized_faces": [],
+    "face_details": [],
+    "unknown_faces_count": 0,
+    "scene_events": [],
+    "telemetry": {},
 }
 
-# Event flag: set by inference thread when new data is available,
-# cleared by SSE generator after broadcasting it.
-latest_data_event = threading.Event()
+_worker_diagnostics: Dict[str, Any] = {
+    "status": "stopped",
+    "status_message": "",
+    "camera_resolution": (0, 0),
+    "yolo_model": ACTIVE_VISION_CONFIG["yolo_model"],
+    "yolo_device": str(SAFE_DEVICE),
+    "yolo_fp16": SAFE_DEVICE != "cpu",
+    "open_vocab": is_yoloe_model(ACTIVE_VISION_CONFIG["yolo_model"]),
+    "open_vocab_count": len(ACTIVE_VISION_CONFIG["open_vocab_classes"]),
+    "face_backend": "SCRFD-10GF + ArcFace-R50",
+    "known_people_count": 0,
+    "known_templates_count": 0,
+    "inference_ms": 0.0,
+    "object_ms": 0.0,
+    "face_ms": 0.0,
+    "effective_fps": 0.0,
+    "vram_alloc_mb": 0.0,
+}
 
-# Event flag: set to signal all threads to gracefully shut down.
 shutdown_event = threading.Event()
+display_queue: queue.Queue = queue.Queue(maxsize=2)
+inference_queue: queue.Queue = queue.Queue(maxsize=1)
+_raw_frame_lock = threading.Lock()
+_latest_raw_frame: Optional[np.ndarray] = None
 
-
-# =============================================================================
-#  INTER-THREAD QUEUES
-# =============================================================================
-# Queues decouple frame production (camera) from consumption (inference, display).
-# maxsize prevents unbounded memory growth if a consumer falls behind.
-
-# Frames waiting to be rendered in the GUI window.
-display_queue = queue.Queue(maxsize=2)
-
-# Frames waiting to be processed by the inference thread.
-inference_queue = queue.Queue(maxsize=1)
-
-# Bounding box annotations produced by inference, consumed by the display thread.
-# Protected by a Lock since both threads access it concurrently.
-shared_annotations = {
+shared_annotations: Dict[str, Any] = {
     "lock": threading.Lock(),
-    "boxes": []  # List of dicts: {"box": [x1, y1, x2, y2], "label": str, "color": (B, G, R)}
+    "boxes": [],
+    "seq": 0,
 }
 
 
+class BoxDisplaySmoother:
+    """Interpolates bounding boxes at 30 FPS between inference cycles via sparse LK flow."""
+
+    def __init__(self, target_flow_width: int = 320, max_shift_px: float = 28.0) -> None:
+        self.target_flow_width = int(target_flow_width)
+        self.max_shift_px = float(max_shift_px)
+        self._lock = threading.Lock()
+        self._prev_gray: Optional[np.ndarray] = None
+        self._active_boxes: List[Dict[str, Any]] = []
+        self._last_seq: int = -1
+
+    def reset(self) -> None:
+        with self._lock:
+            self._prev_gray = None
+            self._active_boxes = []
+            self._last_seq = -1
+
+    @staticmethod
+    def _box_iou(a: List[float], b: List[float]) -> float:
+        x1 = max(a[0], b[0])
+        y1 = max(a[1], b[1])
+        x2 = min(a[2], b[2])
+        y2 = min(a[3], b[3])
+        inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+        if inter <= 0.0:
+            return 0.0
+        area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+        area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+        union = area_a + area_b - inter
+        return inter / union if union > 0.0 else 0.0
+
+    @staticmethod
+    def _label_prefix(label: str) -> str:
+        return label.split(" (", 1)[0]
+
+    def _blend_authoritative(self, raw_boxes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        blended: List[Dict[str, Any]] = []
+        used = set()
+        for raw in raw_boxes:
+            rbox = [float(v) for v in raw["box"]]
+            rpref = self._label_prefix(raw["label"])
+            best_idx = -1
+            best_iou = 0.40
+            for i, prev in enumerate(self._active_boxes):
+                if i in used or self._label_prefix(prev["label"]) != rpref:
+                    continue
+                iou = self._box_iou(prev["box"], rbox)
+                if iou >= best_iou:
+                    best_iou = iou
+                    best_idx = i
+            if best_idx >= 0:
+                used.add(best_idx)
+                pbox = self._active_boxes[best_idx]["box"]
+                merged = [0.75 * r + 0.25 * p for r, p in zip(rbox, pbox)]
+            else:
+                merged = rbox
+            blended.append({"box": merged, "label": raw["label"], "color": raw["color"]})
+        return blended
+
+    def _shift_with_optical_flow(
+        self, prev_gray: np.ndarray, curr_gray: np.ndarray, scale: float, h: int, w: int
+    ) -> None:
+        if not self._active_boxes:
+            return
+        pts_list: List[List[float]] = []
+        box_slices: List[tuple[int, int]] = []
+        for item in self._active_boxes:
+            x1, y1, x2, y2 = item["box"]
+            sx1, sy1, sx2, sy2 = x1 * scale, y1 * scale, x2 * scale, y2 * scale
+            cx, cy = 0.5 * (sx1 + sx2), 0.5 * (sy1 + sy2)
+            bw, bh = max(2.0, sx2 - sx1), max(2.0, sy2 - sy1)
+            start = len(pts_list)
+            pts_list.extend(
+                [
+                    [cx, cy],
+                    [cx - 0.22 * bw, cy - 0.22 * bh],
+                    [cx + 0.22 * bw, cy - 0.22 * bh],
+                    [cx - 0.22 * bw, cy + 0.22 * bh],
+                    [cx + 0.22 * bw, cy + 0.22 * bh],
+                ]
+            )
+            box_slices.append((start, len(pts_list)))
+
+        pts = np.asarray(pts_list, dtype=np.float32).reshape(-1, 1, 2)
+        nxt, st1, _ = cv2.calcOpticalFlowPyrLK(
+            prev_gray, curr_gray, pts, None, winSize=(11, 11), maxLevel=2
+        )
+        back, st2, _ = cv2.calcOpticalFlowPyrLK(
+            curr_gray, prev_gray, nxt, None, winSize=(11, 11), maxLevel=2
+        )
+        if nxt is None or back is None:
+            return
+
+        fb_err = np.linalg.norm(pts.reshape(-1, 2) - back.reshape(-1, 2), axis=1)
+        deltas = (nxt.reshape(-1, 2) - pts.reshape(-1, 2)) / max(1e-6, scale)
+        valid = (st1.reshape(-1) == 1) & (st2.reshape(-1) == 1) & (fb_err < 2.0)
+
+        for item, (s_idx, e_idx) in zip(self._active_boxes, box_slices):
+            v_mask = valid[s_idx:e_idx]
+            if int(np.sum(v_mask)) < 2:
+                continue
+            dxy = deltas[s_idx:e_idx][v_mask]
+            dx = float(np.median(dxy[:, 0]))
+            dy = float(np.median(dxy[:, 1]))
+            if abs(dx) > self.max_shift_px or abs(dy) > self.max_shift_px:
+                continue
+            if abs(dx) < 0.35 and abs(dy) < 0.35:
+                continue
+            x1, y1, x2, y2 = item["box"]
+            bw, bh = x2 - x1, y2 - y1
+            nx1 = float(np.clip(x1 + dx, 0.0, max(0.0, w - bw)))
+            ny1 = float(np.clip(y1 + dy, 0.0, max(0.0, h - bh)))
+            item["box"] = [nx1, ny1, nx1 + bw, ny1 + bh]
+
+    def update(
+        self, frame: np.ndarray, raw_boxes: List[Dict[str, Any]], annotation_seq: int
+    ) -> List[Dict[str, Any]]:
+        if frame is None or frame.size == 0:
+            return raw_boxes
+
+        h, w = frame.shape[:2]
+        scale = min(1.0, self.target_flow_width / float(max(1, w)))
+        sw = max(32, int(round(w * scale)))
+        sh = max(24, int(round(h * scale)))
+
+        with self._lock:
+            if not raw_boxes and not self._active_boxes:
+                self._prev_gray = None
+                self._last_seq = annotation_seq
+                return []
+
+            curr_gray = cv2.resize(
+                cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY),
+                (sw, sh),
+                interpolation=cv2.INTER_AREA,
+            )
+
+            if annotation_seq != self._last_seq:
+                self._active_boxes = self._blend_authoritative(raw_boxes)
+                self._last_seq = annotation_seq
+            elif (
+                self._prev_gray is not None
+                and self._prev_gray.shape == curr_gray.shape
+                and self._active_boxes
+            ):
+                self._shift_with_optical_flow(self._prev_gray, curr_gray, scale, h, w)
+
+            self._prev_gray = curr_gray
+            return [
+                {
+                    "box": [int(round(v)) for v in item["box"]],
+                    "label": item["label"],
+                    "color": item["color"],
+                }
+                for item in self._active_boxes
+            ]
+
+
+_box_smoother = BoxDisplaySmoother()
+
+
+class SceneEventTracker:
+    """Debounces arrival/departure events so Brain sees meaningful transitions."""
+
+    def __init__(self, absent_reset_sec: float = 10.0, event_ttl_sec: float = 15.0) -> None:
+        self.absent_reset_sec = float(absent_reset_sec)
+        self.event_ttl_sec = float(event_ttl_sec)
+        self._present: Dict[str, float] = {}
+        self._last_absent: Dict[str, float] = {}
+        self._last_unknown_ts: float = 0.0
+        self._active_events: List[tuple[str, float]] = []
+
+    def reset(self) -> None:
+        self._present.clear()
+        self._last_absent.clear()
+        self._last_unknown_ts = 0.0
+        self._active_events.clear()
+
+    def update(self, recognized_faces: List[str], unknown_count: int, now: float) -> List[str]:
+        current = set(recognized_faces)
+        for name in current:
+            if name not in self._present:
+                last_left = self._last_absent.get(name, 0.0)
+                if last_left == 0.0 or (now - last_left) >= self.absent_reset_sec:
+                    self._active_events.append((f"{name} arrived", now))
+            self._present[name] = now
+
+        for name in list(self._present.keys()):
+            if name not in current and (now - self._present[name]) >= self.absent_reset_sec:
+                self._last_absent[name] = now
+                self._present.pop(name, None)
+                self._active_events.append((f"{name} left", now))
+
+        if unknown_count > 0 and (now - self._last_unknown_ts) >= 15.0:
+            self._last_unknown_ts = now
+            self._active_events.append(("Unrecognized person visible", now))
+
+        self._active_events = [
+            (msg, ts) for msg, ts in self._active_events if (now - ts) <= self.event_ttl_sec
+        ]
+        # Keep unique latest order
+        seen = set()
+        out: List[str] = []
+        for msg, _ in reversed(self._active_events):
+            if msg not in seen:
+                seen.add(msg)
+                out.append(msg)
+        return list(reversed(out))
+
+
+_scene_events = SceneEventTracker()
+
+_workers_lock = threading.Lock()
+_workers: List[threading.Thread] = []
+_object_detector: Optional[ObjectDetector] = None
+_face_engine: Optional[FaceEngine] = None
+_models_loaded = False
+_models_lock = threading.Lock()
+
+
+def register_status_callback(cb: Callable[[str, str], None]) -> None:
+    with _state_lock:
+        if cb not in _status_callbacks:
+            _status_callbacks.append(cb)
+
+
+def unregister_status_callback(cb: Callable[[str, str], None]) -> None:
+    with _state_lock:
+        if cb in _status_callbacks:
+            _status_callbacks.remove(cb)
+
+
+def _emit_worker_status(state: str, message: str = "") -> None:
+    with _state_lock:
+        _worker_diagnostics["status"] = state
+        _worker_diagnostics["status_message"] = message
+        latest_broadcast_data["status"] = state.lower()
+        callbacks = list(_status_callbacks)
+    for cb in callbacks:
+        try:
+            cb(state, message)
+        except Exception:
+            pass
+
+
+def _put_latest(q: queue.Queue, item: Any) -> None:
+    while True:
+        try:
+            q.put_nowait(item)
+            return
+        except queue.Full:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                pass
+
+
+def _clear_queue(q: queue.Queue) -> None:
+    while True:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            break
+
+
+def _reset_runtime_outputs(status: str = "stopped") -> None:
+    global _broadcast_seq
+    with shared_annotations["lock"]:
+        shared_annotations["boxes"] = []
+        shared_annotations["seq"] = shared_annotations.get("seq", 0) + 1
+    _box_smoother.reset()
+    _scene_events.reset()
+    with _state_lock:
+        _broadcast_seq += 1
+        latest_broadcast_data.clear()
+        latest_broadcast_data.update(
+            {
+                "timestamp": 0.0,
+                "status": status,
+                "detected_objects": [],
+                "object_counts": {},
+                "object_details": [],
+                "recognized_faces": [],
+                "face_details": [],
+                "unknown_faces_count": 0,
+                "scene_events": [],
+                "telemetry": {},
+            }
+        )
+        _worker_diagnostics["status"] = status
+        _worker_diagnostics["status_message"] = ""
+
+
+def get_latest_broadcast_data() -> Dict[str, Any]:
+    with _state_lock:
+        return json.loads(json.dumps(latest_broadcast_data))
+
+
+def get_vision_diagnostics() -> Dict[str, Any]:
+    with _state_lock:
+        diag = dict(_worker_diagnostics)
+    diag["gpu_info"] = dict(GPU_INFO)
+    if SAFE_DEVICE != "cpu":
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                diag["vram_alloc_mb"] = round(
+                    torch.cuda.memory_allocated(0) / (1024 * 1024), 1
+                )
+        except Exception:
+            pass
+    return diag
+
+
+def update_vision_config(
+    camera_index: Optional[int] = None,
+    frame_skip: Optional[int] = None,
+    face_tolerance: Optional[float] = None,
+    yolo_model: Optional[str] = None,
+    yolo_conf_threshold: Optional[float] = None,
+    yolo_imgsz: Optional[int] = None,
+    open_vocab_classes: Optional[Union[str, Sequence[str]]] = None,
+    face_similarity_threshold: Optional[float] = None,
+    capture_width: Optional[int] = None,
+    capture_height: Optional[int] = None,
+) -> None:
+    """Dynamically update vision parameters; propagates immediately to active engines."""
+    if camera_index is not None:
+        ACTIVE_VISION_CONFIG["camera_index"] = int(camera_index)
+    if frame_skip is not None:
+        ACTIVE_VISION_CONFIG["inference_frame_skip"] = max(1, int(frame_skip))
+    if yolo_model is not None:
+        ACTIVE_VISION_CONFIG["yolo_model"] = str(yolo_model)
+    if yolo_conf_threshold is not None:
+        ACTIVE_VISION_CONFIG["yolo_conf_threshold"] = float(
+            np.clip(float(yolo_conf_threshold), 0.20, 0.90)
+        )
+    if yolo_imgsz is not None:
+        ACTIVE_VISION_CONFIG["yolo_imgsz"] = max(320, int(yolo_imgsz))
+    if open_vocab_classes is not None:
+        ACTIVE_VISION_CONFIG["open_vocab_classes"] = sanitize_open_vocab_classes(
+            open_vocab_classes
+        )
+    if capture_width is not None:
+        ACTIVE_VISION_CONFIG["capture_width"] = max(320, int(capture_width))
+    if capture_height is not None:
+        ACTIVE_VISION_CONFIG["capture_height"] = max(240, int(capture_height))
+
+    if face_similarity_threshold is not None:
+        ACTIVE_VISION_CONFIG["face_similarity_threshold"] = float(
+            np.clip(float(face_similarity_threshold), 0.25, 0.70)
+        )
+    if face_tolerance is not None:
+        ACTIVE_VISION_CONFIG["face_match_tolerance"] = float(face_tolerance)
+
+    if _object_detector is not None:
+        _object_detector.update_config(
+            conf_threshold=ACTIVE_VISION_CONFIG["yolo_conf_threshold"],
+            imgsz=ACTIVE_VISION_CONFIG["yolo_imgsz"],
+            open_vocab_classes=(
+                ACTIVE_VISION_CONFIG["open_vocab_classes"]
+                if open_vocab_classes is not None
+                else None
+            ),
+        )
+        with _state_lock:
+            _worker_diagnostics["open_vocab"] = _object_detector.is_yoloe
+            _worker_diagnostics["open_vocab_count"] = len(_object_detector.open_vocab_classes)
+    if _face_engine is not None:
+        if face_similarity_threshold is not None:
+            _face_engine.update_config(
+                similarity_threshold=ACTIVE_VISION_CONFIG["face_similarity_threshold"]
+            )
+        elif face_tolerance is not None:
+            _face_engine.update_config(legacy_tolerance=float(face_tolerance))
+
+
+def load_models(force_reload_yolo: bool = False) -> bool:
+    """Load YOLO26/YOLOE-26 object detector and SCRFD+ArcFace face engine into memory."""
+    global _object_detector, _face_engine, _models_loaded
+
+    with _models_lock:
+        preferred_yolo = ACTIVE_VISION_CONFIG.get("yolo_model", "yoloe-26m-seg.pt")
+        desired_vocab = sanitize_open_vocab_classes(
+            ACTIVE_VISION_CONFIG.get("open_vocab_classes")
+        )
+        if (
+            _models_loaded
+            and _object_detector is not None
+            and _face_engine is not None
+            and not force_reload_yolo
+            and _object_detector.preferred_model == preferred_yolo
+        ):
+            if _object_detector.is_yoloe and _object_detector.open_vocab_classes != desired_vocab:
+                _object_detector.set_open_vocab_classes(desired_vocab)
+                with _state_lock:
+                    _worker_diagnostics["open_vocab_count"] = len(desired_vocab)
+            return True
+
+        print("[Dhatri Vision] Initializing high-accuracy AI engines...")
+        try:
+            if (
+                _object_detector is None
+                or force_reload_yolo
+                or _object_detector.preferred_model != preferred_yolo
+            ):
+                detector = ObjectDetector(
+                    models_dir=MODELS_DIR,
+                    preferred_model=preferred_yolo,
+                    device=SAFE_DEVICE,
+                    conf_threshold=ACTIVE_VISION_CONFIG["yolo_conf_threshold"],
+                    imgsz=ACTIVE_VISION_CONFIG["yolo_imgsz"],
+                    open_vocab_classes=desired_vocab,
+                )
+                detector.load()
+                _object_detector = detector
+                print(
+                    f"[Dhatri Vision] Object Detector ready: {detector.active_model_name} "
+                    f"(device={detector.active_device}, fp16={detector.use_fp16}, "
+                    f"open_vocab={detector.is_yoloe})"
+                )
+
+            if _face_engine is None:
+                fe = FaceEngine(
+                    models_dir=MODELS_DIR,
+                    known_faces_dir=KNOWN_FACES_DIR,
+                    unknown_faces_dir=UNKNOWN_FACES_DIR,
+                    db_path=VISION_DB_PATH,
+                    similarity_threshold=ACTIVE_VISION_CONFIG["face_similarity_threshold"],
+                )
+                fe.load()
+                _face_engine = fe
+                print(f"[Dhatri Vision] Face Engine ready: {fe.backend_name}")
+
+            with _state_lock:
+                _worker_diagnostics["yolo_model"] = _object_detector.active_model_name
+                _worker_diagnostics["yolo_fp16"] = _object_detector.use_fp16
+                _worker_diagnostics["open_vocab"] = _object_detector.is_yoloe
+                _worker_diagnostics["open_vocab_count"] = len(
+                    _object_detector.open_vocab_classes
+                )
+                _worker_diagnostics["face_backend"] = _face_engine.backend_name
+                _worker_diagnostics["known_people_count"] = len(
+                    _face_engine.person_templates
+                )
+                _worker_diagnostics["known_templates_count"] = sum(
+                    len(v) for v in _face_engine.person_templates.values()
+                )
+
+            _models_loaded = True
+            return True
+        except Exception as exc:
+            msg = f"Failed to initialize vision models: {exc}"
+            print(f"[Dhatri Vision] CRITICAL ERROR: {msg}")
+            _emit_worker_status("MODEL_ERROR", msg)
+            return False
+
+
+def _sync_face_diagnostics(fe: FaceEngine) -> Dict[str, int]:
+    people = len(fe.person_templates)
+    templates = sum(len(v) for v in fe.person_templates.values())
+    with _state_lock:
+        _worker_diagnostics["known_people_count"] = people
+        _worker_diagnostics["known_templates_count"] = templates
+    return {"people": people, "templates": templates}
+
+
+def get_or_load_face_engine() -> FaceEngine:
+    """Return active FaceEngine or initialize CPU SCRFD+ArcFace on demand (0 MB GPU VRAM)."""
+    global _face_engine
+    if _face_engine is not None:
+        return _face_engine
+    with _models_lock:
+        if _face_engine is None:
+            fe = FaceEngine(
+                models_dir=MODELS_DIR,
+                known_faces_dir=KNOWN_FACES_DIR,
+                unknown_faces_dir=UNKNOWN_FACES_DIR,
+                db_path=VISION_DB_PATH,
+                similarity_threshold=ACTIVE_VISION_CONFIG["face_similarity_threshold"],
+            )
+            fe.load()
+            _face_engine = fe
+            _sync_face_diagnostics(fe)
+        return _face_engine
+
+
+def is_vision_active() -> bool:
+    """Return True if live webcam capture/inference workers are running."""
+    with _workers_lock:
+        return any(t.is_alive() for t in _workers) and not shutdown_event.is_set()
+
+
+def get_latest_raw_frame() -> Optional[np.ndarray]:
+    """Return a clean unannotated copy of the latest captured camera frame."""
+    with _raw_frame_lock:
+        return _latest_raw_frame.copy() if _latest_raw_frame is not None else None
+
+
+def reload_known_faces() -> Dict[str, int]:
+    """Re-scan known_faces/ and update SQLite cache at runtime."""
+    fe = get_or_load_face_engine()
+    with _models_lock:
+        fe.load_known_faces()
+        return _sync_face_diagnostics(fe)
+
+
+def list_enrolled_people() -> List[Dict[str, Any]]:
+    fe = get_or_load_face_engine()
+    return fe.list_enrolled_people()
+
+
+def list_unknown_face_captures(limit: int = 60) -> List[str]:
+    fe = get_or_load_face_engine()
+    return fe.list_unknown_captures(limit=limit)
+
+
+def inspect_face_frame(
+    bgr_frame: np.ndarray, compute_embedding: bool = False
+) -> FaceInspectionResult:
+    fe = get_or_load_face_engine()
+    return fe.inspect_bgr_for_enrollment(bgr_frame, compute_embedding=compute_embedding)
+
+
+def enroll_face_from_bgr(
+    person_name: str,
+    bgr_frame: np.ndarray,
+    source_tag: str = "cam",
+    require_sharp: bool = True,
+) -> Dict[str, Any]:
+    fe = get_or_load_face_engine()
+    saved_path, info = fe.enroll_bgr(
+        person_name, bgr_frame, source_tag=source_tag, require_sharp=require_sharp
+    )
+    counts = _sync_face_diagnostics(fe)
+    return {
+        "saved_path": saved_path,
+        "det_score": info.det_score,
+        "sharpness": info.sharpness,
+        "high_quality": info.high_quality,
+        **counts,
+    }
+
+
+def enroll_face_from_file(person_name: str, image_path: str) -> Dict[str, Any]:
+    fe = get_or_load_face_engine()
+    saved_path, info = fe.enroll_image_file(person_name, image_path)
+    counts = _sync_face_diagnostics(fe)
+    return {
+        "saved_path": saved_path,
+        "det_score": info.det_score,
+        "sharpness": info.sharpness,
+        "high_quality": info.high_quality,
+        **counts,
+    }
+
+
+def promote_unknown_faces(
+    person_name: str, filepaths: Sequence[str]
+) -> Dict[str, Any]:
+    fe = get_or_load_face_engine()
+    promoted, failures = fe.promote_unknown_files(person_name, filepaths)
+    counts = _sync_face_diagnostics(fe)
+    return {"promoted": promoted, "failures": failures, **counts}
+
+
+def delete_unknown_faces(filepaths: Sequence[str]) -> int:
+    fe = get_or_load_face_engine()
+    return fe.delete_unknown_files(filepaths)
+
+
+def delete_enrolled_photo(person_name: str, filepath: str) -> Dict[str, int]:
+    fe = get_or_load_face_engine()
+    fe.delete_enrolled_photo(person_name, filepath)
+    return _sync_face_diagnostics(fe)
+
+
+def delete_enrolled_person(person_name: str) -> Dict[str, int]:
+    fe = get_or_load_face_engine()
+    fe.delete_enrolled_person(person_name)
+    return _sync_face_diagnostics(fe)
+
+
+def start_workers(
+    camera_index: Optional[int] = None,
+    frame_skip: Optional[int] = None,
+    face_tolerance: Optional[float] = None,
+    **overrides: Any,
+) -> None:
+    """Start webcam capture and inference worker threads cleanly."""
+    with _workers_lock:
+        if _workers:
+            stop_workers()
+
+        try:
+            from config_manager import config
+
+            cam = (
+                camera_index
+                if camera_index is not None
+                else config.get("vision", "camera_index", 0)
+            )
+            skip = (
+                frame_skip
+                if frame_skip is not None
+                else config.get("vision", "inference_frame_skip", 4)
+            )
+            tol = (
+                face_tolerance
+                if face_tolerance is not None
+                else config.get("vision", "face_match_tolerance", 0.6)
+            )
+            yolo_model = overrides.get(
+                "yolo_model", config.get("vision", "yolo_model", "yoloe-26m-seg.pt")
+            )
+            yolo_conf = overrides.get(
+                "yolo_conf_threshold", config.get("vision", "yolo_conf_threshold", 0.45)
+            )
+            yolo_imgsz = overrides.get(
+                "yolo_imgsz", config.get("vision", "yolo_imgsz", 640)
+            )
+            open_vocab_classes = overrides.get(
+                "open_vocab_classes", config.get("vision", "open_vocab_classes", [])
+            )
+            face_sim = overrides.get(
+                "face_similarity_threshold",
+                config.get("vision", "face_similarity_threshold", 0.40),
+            )
+            cap_w = overrides.get(
+                "capture_width", config.get("vision", "capture_width", 1280)
+            )
+            cap_h = overrides.get(
+                "capture_height", config.get("vision", "capture_height", 720)
+            )
+        except Exception:
+            cam, skip, tol = 0, 4, 0.6
+            yolo_model = overrides.get("yolo_model", "yoloe-26m-seg.pt")
+            yolo_conf = overrides.get("yolo_conf_threshold", 0.45)
+            yolo_imgsz = overrides.get("yolo_imgsz", 640)
+            open_vocab_classes = overrides.get("open_vocab_classes", [])
+            face_sim = overrides.get("face_similarity_threshold", 0.40)
+            cap_w = overrides.get("capture_width", 1280)
+            cap_h = overrides.get("capture_height", 720)
+
+        update_vision_config(
+            camera_index=cam,
+            frame_skip=skip,
+            face_tolerance=tol if face_tolerance is not None else None,
+            yolo_model=yolo_model,
+            yolo_conf_threshold=yolo_conf,
+            yolo_imgsz=yolo_imgsz,
+            open_vocab_classes=open_vocab_classes,
+            face_similarity_threshold=face_sim,
+            capture_width=cap_w,
+            capture_height=cap_h,
+        )
+
+        _clear_queue(display_queue)
+        _clear_queue(inference_queue)
+        _reset_runtime_outputs(status="starting")
+        shutdown_event.clear()
+
+        t_cam = threading.Thread(target=camera_thread, daemon=True, name="dhatri-vision-cam")
+        t_inf = threading.Thread(
+            target=inference_worker, daemon=True, name="dhatri-vision-infer"
+        )
+        t_cam.start()
+        t_inf.start()
+        _workers.extend([t_cam, t_inf])
+
+
+def stop_workers() -> None:
+    """Stop worker threads cleanly and invalidate stale broadcast state."""
+    shutdown_event.set()
+    with _workers_lock:
+        for t in _workers:
+            if t.is_alive():
+                t.join(timeout=2.5)
+        _workers.clear()
+
+    _clear_queue(display_queue)
+    _clear_queue(inference_queue)
+    with _raw_frame_lock:
+        global _latest_raw_frame
+        _latest_raw_frame = None
+    if _object_detector is not None:
+        _object_detector.tracker.reset()
+    if _face_engine is not None:
+        _face_engine.reset_tracking()
+    _reset_runtime_outputs(status="stopped")
+
+
+def camera_thread() -> None:
+    """Capture aspect-preserved frames continuously with automatic recovery."""
+    cam_id = ACTIVE_VISION_CONFIG.get("camera_index", 0)
+    cap_w = ACTIVE_VISION_CONFIG.get("capture_width", 1280)
+    cap_h = ACTIVE_VISION_CONFIG.get("capture_height", 720)
+
+    cam_mgr = CameraManager(
+        camera_index=cam_id,
+        target_width=cap_w,
+        target_height=cap_h,
+        status_callback=_emit_worker_status,
+    )
+
+    if not cam_mgr.open():
+        shutdown_event.set()
+        return
+
+    with _state_lock:
+        _worker_diagnostics["camera_resolution"] = cam_mgr.actual_resolution
+
+    frame_count = 0
+    while not shutdown_event.is_set():
+        ok, frame = cam_mgr.read_frame()
+        if not ok or frame is None:
+            if cam_mgr.needs_reconnect():
+                if not cam_mgr.reconnect(shutdown_event=shutdown_event):
+                    shutdown_event.set()
+                    break
+                with _state_lock:
+                    _worker_diagnostics["camera_resolution"] = cam_mgr.actual_resolution
+            else:
+                time.sleep(0.01)
+            continue
+
+        frame_count += 1
+        with _state_lock:
+            _worker_diagnostics["camera_resolution"] = cam_mgr.actual_resolution
+
+        with _raw_frame_lock:
+            global _latest_raw_frame
+            _latest_raw_frame = frame
+
+        skip = ACTIVE_VISION_CONFIG.get("inference_frame_skip", INFERENCE_EVERY_N_FRAMES)
+        if frame_count % skip == 0:
+            _put_latest(inference_queue, frame.copy())
+
+        _put_latest(display_queue, frame.copy())
+
+    cam_mgr.close()
+    print("[Dhatri Vision] Camera capture thread terminated.")
+
+
+def _build_annotations(
+    objects: List[ObjectDetection],
+    faces: List[Any],
+) -> List[Dict[str, Any]]:
+    annotations: List[Dict[str, Any]] = []
+    for obj in objects:
+        x1, y1, x2, y2 = obj.box
+        annotations.append(
+            {
+                "box": [x1, y1, x2, y2],
+                "label": f"{obj.class_name.capitalize()} ({int(round(obj.confidence * 100))}%)",
+                "color": (255, 150, 0),
+            }
+        )
+    for face in faces:
+        x1, y1, x2, y2 = face.box
+        if face.is_known:
+            annotations.append(
+                {
+                    "box": [x1, y1, x2, y2],
+                    "label": f"{face.name} ({face.confidence}%)",
+                    "color": (0, 220, 100),
+                }
+            )
+        else:
+            annotations.append(
+                {
+                    "box": [x1, y1, x2, y2],
+                    "label": "Unknown Face",
+                    "color": (0, 0, 255),
+                }
+            )
+    return annotations
+
+
+def _zone_and_proximity(
+    box: Sequence[int], frame_w: int, frame_h: int, is_person: bool = False
+) -> Tuple[str, str]:
+    x1, y1, x2, y2 = box
+    cx = 0.5 * (x1 + x2) / max(1.0, float(frame_w))
+    zone = "left" if cx < 0.35 else ("right" if cx > 0.65 else "center")
+    area_ratio = (max(1, x2 - x1) * max(1, y2 - y1)) / max(1.0, float(frame_w * frame_h))
+    close_thr = 0.14 if is_person else 0.05
+    far_thr = 0.025 if is_person else 0.008
+    proximity = "close" if area_ratio >= close_thr else ("background" if area_ratio < far_thr else "mid")
+    return zone, proximity
+
+
+def _nearest_person_name(
+    obj_box: Sequence[int],
+    faces: List[Any],
+    frame_w: int,
+    frame_h: int,
+) -> Optional[str]:
+    ox = 0.5 * (obj_box[0] + obj_box[2])
+    oy = 0.5 * (obj_box[1] + obj_box[3])
+    max_dist = 0.28 * max(frame_w, frame_h)
+    best_name: Optional[str] = None
+    best_dist = max_dist
+    for face in faces:
+        if not face.is_known:
+            continue
+        fx = 0.5 * (face.box[0] + face.box[2])
+        fy = 0.5 * (face.box[1] + face.box[3])
+        dist = float(np.hypot(ox - fx, oy - fy))
+        if dist < best_dist:
+            best_dist = dist
+            best_name = face.name
+    return best_name
+
+
+def inference_worker() -> None:
+    """Run GPU object tracking and CPU face recognition in parallel per frame."""
+    global _broadcast_seq
+
+    if not load_models():
+        shutdown_event.set()
+        return
+
+    print("[Dhatri Vision] Inference worker started — waiting for frames...")
+    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="dhatri-vis")
+    last_cycle_ts = time.perf_counter()
+
+    try:
+        while not shutdown_event.is_set():
+            try:
+                frame = inference_queue.get(timeout=0.4)
+            except queue.Empty:
+                continue
+
+            if _object_detector is None or _face_engine is None:
+                continue
+
+            t_start = time.perf_counter()
+            enhanced = preprocess_for_inference(frame)
+            fh, fw = frame.shape[:2]
+
+            def _run_objects() -> tuple[List[ObjectDetection], float]:
+                t0 = time.perf_counter()
+                res = _object_detector.detect(enhanced)  # type: ignore[union-attr]
+                return res, (time.perf_counter() - t0) * 1000.0
+
+            def _run_faces() -> tuple[List[Any], float]:
+                t0 = time.perf_counter()
+                res = _face_engine.process_frame(enhanced, raw_bgr=frame)  # type: ignore[union-attr]
+                return res, (time.perf_counter() - t0) * 1000.0
+
+            fut_obj = executor.submit(_run_objects)
+            fut_face = executor.submit(_run_faces)
+            objects, obj_ms = fut_obj.result()
+            faces, face_ms = fut_face.result()
+
+            # Zero-cost distant-face fallback: only triggers when full-frame SCRFD found 0 faces
+            # despite YOLO detecting a person.
+            if not faces:
+                person_boxes = [obj.box for obj in objects if obj.class_name == "person"]
+                if person_boxes:
+                    t_roi = time.perf_counter()
+                    faces = _face_engine.process_frame(
+                        enhanced, raw_bgr=frame, person_boxes=person_boxes
+                    )
+                    face_ms += (time.perf_counter() - t_roi) * 1000.0
+
+            total_ms = (time.perf_counter() - t_start) * 1000.0
+            now_perf = time.perf_counter()
+            cycle_dt = max(1e-3, now_perf - last_cycle_ts)
+            last_cycle_ts = now_perf
+            eff_fps = 1.0 / cycle_dt
+
+            object_counts: Dict[str, int] = {}
+            detected_objects: List[str] = []
+            object_details: List[Dict[str, Any]] = []
+            for obj in objects:
+                object_counts[obj.class_name] = object_counts.get(obj.class_name, 0) + 1
+                if obj.class_name not in detected_objects:
+                    detected_objects.append(obj.class_name)
+                zone, prox = _zone_and_proximity(
+                    obj.box, fw, fh, is_person=(obj.class_name == "person")
+                )
+                near_person = (
+                    None
+                    if obj.class_name == "person"
+                    else _nearest_person_name(obj.box, faces, fw, fh)
+                )
+                object_details.append(
+                    {
+                        "name": obj.class_name,
+                        "confidence": round(obj.confidence, 3),
+                        "zone": zone,
+                        "proximity": prox,
+                        "near_person": near_person,
+                    }
+                )
+
+            recognized_faces: List[str] = []
+            face_details: List[Dict[str, Any]] = []
+            unknown_faces_count = 0
+            for face in faces:
+                if face.is_known:
+                    if face.name not in recognized_faces:
+                        recognized_faces.append(face.name)
+                else:
+                    unknown_faces_count += 1
+                f_zone, f_prox = _zone_and_proximity(face.box, fw, fh, is_person=True)
+                face_details.append(
+                    {
+                        "name": face.name,
+                        "confidence": face.confidence,
+                        "similarity": round(face.similarity, 3),
+                        "is_known": face.is_known,
+                        "zone": f_zone,
+                        "proximity": f_prox,
+                    }
+                )
+
+            now_wall = time.time()
+            active_events = _scene_events.update(recognized_faces, unknown_faces_count, now_wall)
+
+            new_annotations = _build_annotations(objects, faces)
+            with shared_annotations["lock"]:
+                shared_annotations["boxes"] = new_annotations
+                shared_annotations["seq"] = shared_annotations.get("seq", 0) + 1
+
+            telemetry = {
+                "inference_ms": round(total_ms, 1),
+                "object_ms": round(obj_ms, 1),
+                "face_ms": round(face_ms, 1),
+                "effective_fps": round(eff_fps, 1),
+                "yolo_model": _object_detector.active_model_name,
+                "yolo_imgsz": _object_detector.imgsz,
+                "open_vocab": _object_detector.is_yoloe,
+            }
+
+            with _state_lock:
+                _broadcast_seq += 1
+                latest_broadcast_data.update(
+                    {
+                        "timestamp": now_wall,
+                        "status": "running",
+                        "detected_objects": detected_objects,
+                        "object_counts": object_counts,
+                        "object_details": object_details,
+                        "recognized_faces": recognized_faces,
+                        "face_details": face_details,
+                        "unknown_faces_count": unknown_faces_count,
+                        "scene_events": active_events,
+                        "telemetry": telemetry,
+                    }
+                )
+                _worker_diagnostics.update(
+                    {
+                        "status": "ONLINE",
+                        "inference_ms": round(total_ms, 1),
+                        "object_ms": round(obj_ms, 1),
+                        "face_ms": round(face_ms, 1),
+                        "effective_fps": round(eff_fps, 1),
+                    }
+                )
+    finally:
+        executor.shutdown(wait=False)
+        print("[Dhatri Vision] Inference thread terminated.")
+
+
 # =============================================================================
-#  FASTAPI APPLICATION SETUP
+#  FASTAPI ENDPOINTS
 # =============================================================================
 
 app = FastAPI(title="Vision Microservice API")
-
-# Allow all CORS origins so the GUI frontend and brain can connect freely.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -291,574 +1173,78 @@ app.add_middleware(
 )
 
 
-# =============================================================================
-#  WORKER THREAD MANAGEMENT
-# =============================================================================
-# The camera and inference threads are managed as a pair. They can be
-# started and stopped together, which is useful for graceful restarts.
-
-_workers = []  # Holds references to active worker threads
-
-
-def start_workers():
-    """Spins up the camera capture and inference worker threads.
-
-    If workers are already running, they are stopped first to avoid
-    duplicate threads competing for the same resources.
-    """
-    global _workers
-    if _workers:
-        stop_workers()
-
-    shutdown_event.clear()
-
-    # Camera thread: captures raw frames from the webcam
-    t1 = threading.Thread(target=camera_thread, daemon=True)
-    # Inference thread: runs YOLO + face recognition on queued frames
-    t2 = threading.Thread(target=inference_worker, daemon=True)
-
-    t1.start()
-    t2.start()
-    _workers.extend([t1, t2])
-
-
-def stop_workers():
-    """Signals all worker threads to stop and waits for them to exit.
-
-    Uses a short timeout to avoid blocking indefinitely if a thread is stuck.
-    """
-    global _workers
-    shutdown_event.set()
-    for t in _workers:
-        if t.is_alive():
-            t.join(timeout=2.0)
-    _workers.clear()
-
-
-# =============================================================================
-#  CAMERA CAPTURE THREAD
-# =============================================================================
-
-def camera_thread():
-    """Continuously grabs frames from the webcam in a background thread.
-
-    Frames are pushed to two queues:
-      - inference_queue: for the AI inference thread (every Nth frame)
-      - display_queue:   for the GUI rendering loop (every frame)
-
-    Both queues use a "drop oldest" policy when full, ensuring the system
-    always processes the most recent frame rather than building up lag.
-    """
-    print("[Dhatri Vision] Starting webcam capture thread...")
-
-    # cv2.CAP_DSHOW (DirectShow) prevents some hanging issues on Windows.
-    # If it fails, we fall back to the default backend.
-    cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
-    if not cap.isOpened():
-        cap = cv2.VideoCapture(0)  # Fallback to default backend
-
-    if not cap.isOpened():
-        print("[Dhatri Vision] ERROR: Could not open webcam.")
-        shutdown_event.set()
-        return
-
-    # Request a 640x480 resolution from the camera hardware.
-    # The camera may ignore this if it doesn't support this exact resolution.
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-
-    frame_count = 0
-
-    while not shutdown_event.is_set():
-        ret, frame = cap.read()
-        if not ret:
-            # Camera glitch — brief sleep to avoid busy-spinning, then retry
-            time.sleep(0.01)
-            continue
-
-        # Ensure consistent resolution regardless of camera output
-        height, width = frame.shape[:2]
-        if width > 640 or height > 480:
-            frame = cv2.resize(frame, (640, 480))
-
-        frame_count += 1
-
-        # ── Push to inference queue (every Nth frame) ────────────────────
-        # We only run heavy AI inference every N frames to save compute.
-        # If the inference thread hasn't consumed the previous frame yet,
-        # we drop the old one and replace it with the newest frame.
-        if frame_count % INFERENCE_EVERY_N_FRAMES == 0:
-            if inference_queue.full():
-                try:
-                    inference_queue.get_nowait()  # Drop stale frame
-                except queue.Empty:
-                    pass
-            inference_queue.put(frame.copy())  # .copy() to avoid shared buffer issues
-
-        # ── Push to display queue (every frame) ──────────────────────────
-        # The GUI loop wants every frame for smooth video playback.
-        # Same "drop oldest" policy as above.
-        if display_queue.full():
-            try:
-                display_queue.get_nowait()
-            except queue.Empty:
-                pass
-        display_queue.put(frame)
-
-    cap.release()
-    print("[Dhatri Vision] Camera capture thread terminated.")
-
-
-# =============================================================================
-#  GLOBAL MODEL CACHES
-# =============================================================================
-# Heavy models (YOLO, face encodings) are loaded once and kept in memory
-# for the entire lifetime of the service. This avoids re-loading on every
-# inference frame, which would be prohibitively slow.
-
-_yolo_model = None              # The loaded YOLO model instance
-_known_face_names = []           # Parallel list of person names
-_known_face_encodings = []       # Parallel list of 128-dim face encoding vectors
-_dynamic_encodings = {}          # Runtime-learned encodings: {name: [encoding, ...]}
-MAX_DYNAMIC_ENCODINGS = 5        # Max dynamic encodings per person (prevents memory creep)
-_models_loaded = False           # Guard flag to prevent double-loading
-
-
-# =============================================================================
-#  FACE DISTANCE → CONFIDENCE CONVERSION
-# =============================================================================
-
-def face_distance_to_confidence(face_distance, face_match_threshold=0.6):
-    """Converts a raw face distance value to a human-readable confidence %.
-
-    The face_recognition library returns a euclidean distance where:
-      - 0.0 = identical face
-      - 0.6 = default match threshold (faces below this are considered a "match")
-      - 1.0+ = completely different face
-
-    The naive formula `(1.0 - distance) * 100` is misleading because a
-    perfectly valid match at distance 0.5 would display as only "50%",
-    which sounds terrible to a user.
-
-    This function uses a non-linear curve that maps distances more intuitively:
-      - distance 0.3 → ~96%  (very confident match)
-      - distance 0.4 → ~93%
-      - distance 0.5 → ~87%  (solid match, was showing as 50% before!)
-      - distance 0.6 → ~50%  (borderline, at the tolerance threshold)
-
-    Args:
-        face_distance: Raw euclidean distance from face_recognition.face_distance()
-        face_match_threshold: The tolerance value used for matching (default 0.6)
-
-    Returns:
-        Integer percentage (0–100) representing match confidence.
-    """
-    if face_distance > face_match_threshold:
-        # Beyond the threshold — linearly taper down to 0%
-        range_val = (1.0 - face_match_threshold)
-        linear_val = (1.0 - face_distance) / (range_val * 2.0)
-        return max(0, int(linear_val * 100))
-    else:
-        # Within the threshold — apply non-linear boost
-        range_val = face_match_threshold
-        linear_val = 1.0 - (face_distance / (range_val * 2.0))
-        confidence = linear_val + ((1.0 - linear_val) * ((linear_val - 0.5) * 2) ** 0.2)
-        return min(100, int(confidence * 100))
-
-
-# =============================================================================
-#  MODEL LOADING
-# =============================================================================
-
-def load_models():
-    """Loads YOLO model and known face encodings into global memory.
-
-    This function is called once by the inference worker thread. It:
-      1. Loads the YOLO model weights from disk
-      2. Scans the known_faces/ directory for reference face images
-      3. Computes 128-dimensional face encodings for each reference image
-
-    Known faces can be organized in two ways (both work simultaneously):
-      - Folder-per-person:  known_faces/PersonName/*.jpg   (multiple angles)
-      - Flat files:         known_faces/PersonName.jpg     (single image, legacy)
-
-    The folder-per-person approach is recommended because having 3–5 reference
-    photos from different angles dramatically improves recognition accuracy.
-    """
-    global _yolo_model, _known_face_names, _known_face_encodings, _models_loaded
-
-    # Guard: only load once
-    if _models_loaded:
-        return
-
-    print("[Dhatri Vision] Initializing AI models...")
-
-    # ── Load YOLO model ──────────────────────────────────────────────────
-    if not os.path.exists(YOLO_MODEL_PATH):
-        print(f"[Dhatri Vision] CRITICAL ERROR: YOLO model not found at {YOLO_MODEL_PATH}")
-        print("[Dhatri Vision] Please run setup_assets.py to download it.")
-        return
-
-    try:
-        _yolo_model = YOLO(YOLO_MODEL_PATH)
-        device_label = "GPU" if SAFE_DEVICE != "cpu" else "CPU"
-        print(f"[Dhatri Vision] YOLO model loaded — running on {device_label}")
-    except Exception as e:
-        print(f"[Dhatri Vision] Error loading YOLO model: {e}")
-        return
-
-    # ── Load known face encodings ────────────────────────────────────────
-    _known_face_names.clear()
-    _known_face_encodings.clear()
-    print(f"[Dhatri Vision] Scanning {KNOWN_FACES_DIR} for known faces...")
-
-    def _load_face_image(filepath, label):
-        """Encode a single face image and append to the global lists.
-
-        Args:
-            filepath: Absolute path to the image file
-            label: The person's name to associate with this encoding
-
-        Returns:
-            True if a face was found and encoded, False otherwise.
-        """
-        image = face_recognition.load_image_file(filepath)
-        encodings = face_recognition.face_encodings(image)
-        if len(encodings) > 0:
-            _known_face_names.append(label)
-            _known_face_encodings.append(encodings[0])
-            return True
-        return False
-
-    # Iterate over entries in the known_faces directory
-    for entry in os.listdir(KNOWN_FACES_DIR):
-        entry_path = os.path.join(KNOWN_FACES_DIR, entry)
-
-        if os.path.isdir(entry_path):
-            # ── Folder-per-person layout ─────────────────────────────────
-            # Each subfolder name is a person's name, and every image inside
-            # is a reference photo (front, side, different lighting, etc.)
-            name = entry
-            loaded_count = 0
-            for img_file in os.listdir(entry_path):
-                if img_file.lower().endswith(('.png', '.jpg', '.jpeg')):
-                    img_path = os.path.join(entry_path, img_file)
-                    if _load_face_image(img_path, name):
-                        loaded_count += 1
-                    else:
-                        print(f"  -> Warning: No face found in {entry}/{img_file}")
-            if loaded_count > 0:
-                print(f"  -> Learned face: {name} ({loaded_count} reference image{'s' if loaded_count > 1 else ''})")
-            else:
-                print(f"  -> Warning: No usable face images in folder {entry}/")
-
-        elif entry.lower().endswith(('.png', '.jpg', '.jpeg')):
-            # ── Flat file layout (legacy/simple) ─────────────────────────
-            # The filename (without extension) is used as the person's name.
-            name = os.path.splitext(entry)[0]
-            if _load_face_image(entry_path, name):
-                print(f"  -> Learned face: {name} (1 reference image)")
-            else:
-                print(f"  -> Warning: No face found in {entry}")
-
-    # Summary
-    unique_names = len(set(_known_face_names))
-    print(
-        f"[Dhatri Vision] Loaded {len(_known_face_encodings)} encodings for "
-        f"{unique_names} known {'person' if unique_names == 1 else 'people'} "
-        f"into global memory."
-    )
-
-    # Log face detection model being used
-    if FACE_DETECT_MODEL == "cnn":
-        print("[Dhatri Vision] Face detection: using CNN model (NVIDIA GPU accelerated)")
-    else:
-        print("[Dhatri Vision] Face detection: using HOG model (CPU)")
-
-    _models_loaded = True
-
-
-# =============================================================================
-#  INFERENCE WORKER THREAD
-# =============================================================================
-
-def inference_worker():
-    """Background thread that runs the AI inference pipeline.
-
-    This is where the heavy computation happens. For each frame pulled
-    from the inference_queue, this thread:
-
-      1. Optionally enhances brightness/contrast for poor lighting
-      2. Runs YOLO object detection to find objects and people
-      3. If a person is detected, runs face recognition to identify them
-      4. Updates shared_annotations for the GUI and latest_broadcast_data for SSE
-
-    The face recognition pipeline:
-      - Detect face locations using HOG (CPU) or CNN (GPU) model
-      - Compute 128-dim face encodings for each detected face
-      - Compare against all known encodings (static + dynamic)
-      - The closest match below the tolerance threshold is accepted
-      - High-confidence matches are cached as "dynamic encodings" to improve
-        recognition from different angles over time (self-learning)
-    """
-    global latest_broadcast_data, _yolo_model, _known_face_names, _known_face_encodings, _dynamic_encodings
-
-    # Load AI models in this thread (not the main thread) to ensure the
-    # CUDA context is owned by the thread that will use it. CUDA contexts
-    # are thread-local — creating them in one thread and using in another
-    # causes crashes.
-    if not _models_loaded:
-        load_models()
-
-    if shutdown_event.is_set() or not _models_loaded:
-        return
-
-    print("[Dhatri Vision] Inference worker started — waiting for frames...")
-
-    # Create local references for faster access inside the hot loop
-    yolo_model = _yolo_model
-    known_face_names = _known_face_names
-    known_face_encodings = _known_face_encodings
-    dynamic_encodings = _dynamic_encodings
-
-    while not shutdown_event.is_set():
-        # ── Wait for a frame from the camera thread ──────────────────────
-        try:
-            frame = inference_queue.get(timeout=0.5)
-        except queue.Empty:
-            # No frame available — loop back and check shutdown_event
-            continue
-
-        current_timestamp = time.time()
-        detected_objects = []     # Unique object class names for this frame
-        recognized_faces = []     # Unique recognized person names for this frame
-        unknown_faces_count = 0   # Number of unrecognized faces in this frame
-        new_annotations = []      # Bounding boxes to draw on the GUI
-
-        # ── Adaptive brightness/contrast enhancement ─────────────────────
-        # If the frame is too dark (< 80) or washed out (> 200), apply a
-        # mild contrast boost. This helps both YOLO and face_recognition
-        # perform better in suboptimal lighting conditions.
-        # cv2.convertScaleAbs is very fast (~0.1ms) so this adds negligible cost.
-        mean_brightness = np.mean(frame)
-        if mean_brightness < 80 or mean_brightness > 200:
-            enhanced_frame = cv2.convertScaleAbs(frame, alpha=1.1, beta=10)
-        else:
-            enhanced_frame = frame
-
-        person_detected = False
-
-        # ═════════════════════════════════════════════════════════════════
-        #  STAGE 1: OBJECT DETECTION (YOLO)
-        # ═════════════════════════════════════════════════════════════════
-        # Run YOLO on the frame to detect all objects (people, laptops, etc.)
-        # imgsz=640 uses YOLO's native resolution for best accuracy.
-        # device=SAFE_DEVICE routes to GPU or CPU based on startup detection.
-        results = yolo_model(enhanced_frame, imgsz=640, verbose=False, device=SAFE_DEVICE)
-
-        if len(results) > 0:
-            for box in results[0].boxes:
-                # Extract detection metadata
-                class_id = int(box.cls[0])       # Numeric class ID (e.g., 0 = person)
-                conf = float(box.conf[0])         # Confidence score (0.0 to 1.0)
-                class_name = yolo_model.names[class_id]  # Human-readable class name
-
-                # Flag if we saw a person — this gates face recognition below
-                if class_name == "person":
-                    person_detected = True
-
-                # Extract bounding box pixel coordinates
-                x1, y1, x2, y2 = map(int, box.xyxy[0])
-
-                # Track unique object types (deduplicated for the SSE broadcast)
-                if class_name not in detected_objects:
-                    detected_objects.append(class_name)
-
-                # Create annotation for the GUI overlay (blue for objects)
-                label_text = f"{class_name.capitalize()} ({int(conf * 100)}%)"
-                new_annotations.append({
-                    "box": [x1, y1, x2, y2],
-                    "label": label_text,
-                    "color": (255, 150, 0)  # BGR: orange-blue
-                })
-
-        # ═════════════════════════════════════════════════════════════════
-        #  STAGE 2: FACE RECOGNITION
-        # ═════════════════════════════════════════════════════════════════
-        # OPTIMIZATION: Only run the expensive face recognition pipeline
-        # if YOLO detected at least one person in the frame. This avoids
-        # wasting compute on empty rooms or frames with only objects.
-        if person_detected:
-            # face_recognition expects RGB, but OpenCV captures in BGR
-            rgb_frame = cv2.cvtColor(enhanced_frame, cv2.COLOR_BGR2RGB)
-
-            # ── Detect face locations ────────────────────────────────────
-            # model=FACE_DETECT_MODEL uses "cnn" (GPU, more accurate) when
-            # dlib CUDA is available, otherwise "hog" (CPU, faster).
-            face_locations = face_recognition.face_locations(
-                rgb_frame,
-                model=FACE_DETECT_MODEL
-            )
-
-            if len(face_locations) > 0:
-                # ── Compute face encodings ───────────────────────────────
-                # For each detected face, compute a 128-dimensional vector
-                # that uniquely represents the face's geometry. These vectors
-                # can be compared using euclidean distance.
-                face_encodings = face_recognition.face_encodings(rgb_frame, face_locations)
-
-                # ── Match each face against known people ─────────────────
-                # Process all faces in the frame simultaneously
-                for (top, right, bottom, left), face_encoding in zip(face_locations, face_encodings):
-                    name = "Unknown"
-                    match_pct = 0
-
-                    if len(known_face_encodings) > 0:
-                        # Build a combined list of all known encodings:
-                        # static (from disk) + dynamic (learned at runtime)
-                        all_encs = known_face_encodings.copy()
-                        all_names = known_face_names.copy()
-                        for d_name, d_list in dynamic_encodings.items():
-                            all_encs.extend(d_list)
-                            all_names.extend([d_name] * len(d_list))
-
-                        # Compare the detected face against ALL known encodings
-                        matches = face_recognition.compare_faces(
-                            all_encs, face_encoding, tolerance=FACE_MATCH_TOLERANCE
-                        )
-                        # Get euclidean distances (lower = more similar)
-                        face_distances = face_recognition.face_distance(all_encs, face_encoding)
-
-                        # Find the closest match
-                        best_match_index = np.argmin(face_distances)
-
-                        # Only accept the match if it's within the tolerance threshold
-                        if matches[best_match_index]:
-                            name = all_names[best_match_index]
-                            # Convert raw distance to an intuitive confidence %
-                            match_pct = face_distance_to_confidence(
-                                face_distances[best_match_index], FACE_MATCH_TOLERANCE
-                            )
-
-                            # ── Self-learning: cache high-confidence angles ──
-                            # When we get a very confident match (>85%), save
-                            # the encoding so future frames from this angle
-                            # match even better. Capped at MAX_DYNAMIC_ENCODINGS
-                            # per person to prevent unbounded memory growth.
-                            if match_pct > 85:
-                                if name not in dynamic_encodings:
-                                    dynamic_encodings[name] = []
-                                dynamic_encodings[name].append(face_encoding)
-                                if len(dynamic_encodings[name]) > MAX_DYNAMIC_ENCODINGS:
-                                    dynamic_encodings[name].pop(0)  # FIFO eviction
-
-                    # ── Create annotation based on recognition result ────
-                    if name != "Unknown":
-                        if name not in recognized_faces:
-                            recognized_faces.append(name)
-                        # Green bounding box for recognized faces
-                        new_annotations.append({
-                            "box": [left, top, right, bottom],
-                            "label": f"{name} ({match_pct}%)",
-                            "color": (0, 255, 0)  # BGR: green
-                        })
-                    else:
-                        unknown_faces_count += 1
-                        # Red bounding box for unknown faces
-                        new_annotations.append({
-                            "box": [left, top, right, bottom],
-                            "label": "Unknown Face",
-                            "color": (0, 0, 255)  # BGR: red
-                        })
-
-                        # ── Save unknown face crop to disk ───────────────
-                        # These can be reviewed later to add new people to
-                        # the known_faces directory.
-                        face_image = frame[top:bottom, left:right]
-                        if face_image.size > 0:
-                            timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-                            filename = os.path.join(
-                                UNKNOWN_FACES_DIR, f"unknown_{timestamp_str}.jpg"
-                            )
-                            cv2.imwrite(filename, face_image)
-
-        # ── Update shared annotations for the GUI thread ─────────────────
-        # Uses a Lock to prevent the GUI thread from reading a partially
-        # updated annotation list.
-        with shared_annotations["lock"]:
-            shared_annotations["boxes"] = new_annotations
-
-        # ── Update SSE broadcast data ────────────────────────────────────
-        # This dict is sent to all connected SSE clients on the next poll.
-        latest_broadcast_data = {
-            "timestamp": current_timestamp,
-            "detected_objects": detected_objects,
-            "recognized_faces": recognized_faces,
-            "unknown_faces_count": unknown_faces_count
-        }
-        # Signal the SSE generator that new data is available
-        latest_data_event.set()
-
-    print("[Dhatri Vision] Inference thread terminated.")
-
-
-# =============================================================================
-#  FASTAPI ENDPOINTS
-# =============================================================================
-
 async def event_generator():
-    """Async generator that yields Server-Sent Events (SSE).
-
-    Continuously checks for new detection data and yields it as JSON.
-    The 50ms sleep interval prevents busy-spinning while keeping latency low.
-    SSE format: each message is prefixed with "data: " and ends with double newline.
-    """
-    while True:
-        if latest_data_event.is_set():
-            latest_data_event.clear()
-            data_json = json.dumps(latest_broadcast_data)
-            yield f"data: {data_json}\n\n"
-        await asyncio.sleep(0.05)  # ~20 updates/sec max
+    """Per-client SSE generator keyed on monotonic _broadcast_seq."""
+    last_seen_seq = -1
+    while not shutdown_event.is_set():
+        payload = None
+        with _state_lock:
+            seq = _broadcast_seq
+            if seq != last_seen_seq:
+                payload = json.dumps(latest_broadcast_data)
+                last_seen_seq = seq
+        if payload is not None:
+            yield f"data: {payload}\n\n"
+        await asyncio.sleep(0.05)
 
 
 @app.get("/stream")
 async def stream():
-    """SSE endpoint that streams live vision detection results.
-
-    Connect via EventSource in JavaScript:
-        const source = new EventSource("http://localhost:8000/stream");
-        source.onmessage = (event) => { console.log(JSON.parse(event.data)); };
-
-    Returns a continuous stream of JSON objects with fields:
-        - timestamp: Unix timestamp of the detection
-        - detected_objects: list of object class names
-        - recognized_faces: list of recognized person names
-        - unknown_faces_count: number of unrecognized faces
-    """
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
 @app.get("/status")
 async def status():
-    """REST endpoint that returns the most recent detection snapshot.
-
-    Unlike /stream (which is continuous), this returns a single JSON response
-    with the latest detection data. Useful for polling or one-off checks.
-    """
-    return latest_broadcast_data
+    return JSONResponse(get_latest_broadcast_data())
 
 
-def run_fastapi():
-    """Starts the FastAPI/Uvicorn server.
+@app.get("/health")
+async def health():
+    return JSONResponse(get_vision_diagnostics())
 
-    Uses uvicorn.Config + Server explicitly (instead of uvicorn.run) to avoid
-    signal handler conflicts when running in a background thread. Signal
-    handlers can only be installed on the main thread, so the simpler
-    uvicorn.run() would crash here.
-    """
+
+def set_open_vocab_classes(
+    raw_classes: Optional[Union[str, Sequence[str]]],
+) -> Dict[str, Any]:
+    """Update open-vocabulary target classes dynamically and return active class list."""
+    update_vision_config(open_vocab_classes=raw_classes if raw_classes is not None else [])
+    return {
+        "status": "ok",
+        "open_vocab": bool(_object_detector.is_yoloe) if _object_detector else is_yoloe_model(
+            ACTIVE_VISION_CONFIG["yolo_model"]
+        ),
+        "classes": list(ACTIVE_VISION_CONFIG["open_vocab_classes"]),
+    }
+
+
+@app.post("/reload_faces")
+async def api_reload_faces():
+    return JSONResponse(reload_known_faces())
+
+
+@app.get("/faces")
+async def api_list_faces():
+    people = list_enrolled_people()
+    return JSONResponse(
+        {
+            "people": [
+                {"name": p["name"], "photos": p["count"], "templates": p["templates"]}
+                for p in people
+            ]
+        }
+    )
+
+
+@app.post("/set_classes")
+async def api_set_classes(payload: Dict[str, Any] = Body(...)):
+    raw_classes = payload.get("classes") if isinstance(payload, dict) else None
+    return JSONResponse(set_open_vocab_classes(raw_classes))
+
+
+def run_fastapi() -> None:
     print("[Dhatri Vision] Starting FastAPI server on http://0.0.0.0:8000 ...")
-    config = uvicorn.Config(app, host="0.0.0.0", port=8000, log_level="info")
-    server = uvicorn.Server(config)
+    cfg = uvicorn.Config(app, host="0.0.0.0", port=8000, log_level="info")
+    server = uvicorn.Server(cfg)
     server.run()
 
 
@@ -866,170 +1252,92 @@ def run_fastapi():
 #  GUI ANNOTATION RENDERING
 # =============================================================================
 
-def draw_annotations(frame, annotations):
-    """Draws bounding boxes and labels on a video frame.
-
-    Each annotation dict contains:
-        - box: [x1, y1, x2, y2] pixel coordinates of the bounding box
-        - label: Text to display (e.g., "Hardik (92%)")
-        - color: BGR tuple for the box and label background
-
-    Labels are positioned above the bounding box by default. If the box is
-    too close to the top edge of the frame, the label is pushed below.
-    Similarly, labels near the right edge are shifted left to stay visible.
-
-    Args:
-        frame: The OpenCV frame (numpy array) to draw on (modified in place)
-        annotations: List of annotation dicts
-
-    Returns:
-        The annotated frame (same reference as input).
-    """
+def draw_annotations(frame: np.ndarray, annotations: List[Dict[str, Any]]) -> np.ndarray:
+    """Draw edge-clamped bounding boxes and confidence labels on frame."""
     for ann in annotations:
         x1, y1, x2, y2 = ann["box"]
         label = ann["label"]
         color = ann["color"]
 
-        # Draw the bounding box rectangle
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
 
-        # Measure text size for the label background
         font = cv2.FONT_HERSHEY_SIMPLEX
-        font_scale = 0.5
+        font_scale = 0.52
         thickness = 1
-        text_size, _ = cv2.getTextSize(label, font, font_scale, thickness)
-        text_w, text_h = text_size
+        (text_w, text_h), _ = cv2.getTextSize(label, font, font_scale, thickness)
 
-        # Default: position label ABOVE the bounding box
         rect_x1 = x1
         rect_y1 = y1 - text_h - 8
-        rect_x2 = x1 + text_w + 4
+        rect_x2 = x1 + text_w + 6
         rect_y2 = y1
         text_y = y1 - 4
 
-        # ── Clamp to frame boundaries ────────────────────────────────
         if rect_y1 < 0:
-            # Box is near the top edge — push label below the top edge
             rect_y1 = y1
             rect_y2 = y1 + text_h + 8
             text_y = y1 + text_h + 4
-
         if rect_x2 > frame.shape[1]:
-            # Label overflows the right edge — shift left
             shift = rect_x2 - frame.shape[1]
             rect_x1 -= shift
             rect_x2 -= shift
-
         if rect_x1 < 0:
-            # Label overflows the left edge — clamp to 0
             rect_x1 = 0
-            rect_x2 = text_w + 4
+            rect_x2 = text_w + 6
 
-        # Draw filled rectangle behind the label text for readability
         cv2.rectangle(frame, (rect_x1, rect_y1), (rect_x2, rect_y2), color, -1)
-        # Draw the label text in white
-        cv2.putText(frame, label, (rect_x1 + 2, text_y), font, font_scale, (255, 255, 255), thickness)
-
+        cv2.putText(
+            frame,
+            label,
+            (rect_x1 + 3, text_y),
+            font,
+            font_scale,
+            (255, 255, 255),
+            thickness,
+            cv2.LINE_AA,
+        )
     return frame
 
 
-def get_annotated_frame(timeout=0.1):
-    """Convenience function: grabs a frame and draws annotations on it.
-
-    Used by external callers (e.g., the GUI module) who want a ready-to-display
-    frame without manually managing the display_queue and shared_annotations.
-
-    Args:
-        timeout: Max seconds to wait for a frame from the display queue.
-
-    Returns:
-        Annotated frame (numpy array), or None if no frame was available.
-    """
+def get_annotated_frame(timeout: float = 0.1) -> Optional[np.ndarray]:
+    """Pop latest frame from display_queue and draw smooth interpolated boxes."""
     try:
         frame = display_queue.get(timeout=timeout)
     except queue.Empty:
         return None
 
     with shared_annotations["lock"]:
-        boxes_to_draw = shared_annotations["boxes"].copy()
+        boxes_to_draw = list(shared_annotations["boxes"])
+        ann_seq = int(shared_annotations.get("seq", 0))
 
-    return draw_annotations(frame, boxes_to_draw)
+    smoothed = _box_smoother.update(frame, boxes_to_draw, ann_seq)
+    return draw_annotations(frame, smoothed)
 
 
-# =============================================================================
-#  MAIN GUI LOOP (runs on the main thread)
-# =============================================================================
-
-def main_gui_loop():
-    """Renders annotated video frames in a local OpenCV window.
-
-    IMPORTANT: This function MUST run on the main thread. On macOS and Windows,
-    OpenCV's GUI functions (namedWindow, imshow, waitKey) are only safe to call
-    from the main thread. Calling them from a background thread causes crashes
-    or hangs.
-
-    The loop:
-      1. Pulls the latest frame from the display_queue
-      2. Copies the current annotations (thread-safe via Lock)
-      3. Draws bounding boxes and labels on the frame
-      4. Displays the frame in the "Dhatri Vision Feed" window
-      5. Checks for 'q' keypress to trigger graceful shutdown
-
-    Press 'q' in the OpenCV window to stop the entire vision service.
-    """
+def main_gui_loop() -> None:
     print("[Dhatri Vision] Initializing GUI window...")
     window_name = "Dhatri Vision Feed"
     cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
 
     while not shutdown_event.is_set():
-        try:
-            # Pull the latest frame from the camera thread
-            frame = display_queue.get(timeout=0.1)
-        except queue.Empty:
-            # No frame yet — but we MUST still pump the OpenCV event loop,
-            # otherwise the window becomes unresponsive on Windows/macOS.
-            if cv2.waitKey(1) & 0xFF == ord('q'):
+        frame = get_annotated_frame(timeout=0.1)
+        if frame is None:
+            if cv2.waitKey(1) & 0xFF == ord("q"):
                 shutdown_event.set()
                 break
             continue
 
-        # Thread-safe copy of the current annotations
-        with shared_annotations["lock"]:
-            boxes_to_draw = shared_annotations["boxes"].copy()
-
-        # Draw bounding boxes and labels onto the frame
-        frame = draw_annotations(frame, boxes_to_draw)
-
-        # Display the annotated frame
         cv2.imshow(window_name, frame)
-
-        # Check for 'q' keypress → graceful shutdown
-        if cv2.waitKey(1) & 0xFF == ord('q'):
+        if cv2.waitKey(1) & 0xFF == ord("q"):
             print("[Dhatri Vision] Shutting down (user pressed 'q')...")
             shutdown_event.set()
             break
 
-    # Cleanup: close the OpenCV window and force-exit
-    # os._exit is used because background daemon threads (camera, inference,
-    # FastAPI) don't respond to normal sys.exit() cleanly.
+    stop_workers()
     cv2.destroyAllWindows()
-    os._exit(0)
 
-
-# =============================================================================
-#  ENTRY POINT
-# =============================================================================
 
 if __name__ == "__main__":
-    # 1. Start the FastAPI server in a background daemon thread.
-    #    This serves the /stream and /status endpoints on port 8000.
     fastapi_thread = threading.Thread(target=run_fastapi, daemon=True)
     fastapi_thread.start()
-
-    # 2. Start the camera capture and inference worker threads.
-    #    These run as daemon threads and will be killed when the main thread exits.
     start_workers()
-
-    # 3. Run the GUI event loop on the main thread.
-    #    This blocks until the user presses 'q' or the window is closed.
     main_gui_loop()
