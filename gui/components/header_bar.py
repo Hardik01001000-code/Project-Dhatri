@@ -1,7 +1,7 @@
 from PyQt6.QtWidgets import (
-    QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QFrame
+    QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QFrame
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QSize
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QCursor
 from gui.components.ai_orb import AiOrbWidget
 
@@ -11,6 +11,7 @@ class HeaderBar(QFrame):
     mute_toggled = pyqtSignal(bool)
     clear_chat_clicked = pyqtSignal()
     diagnostics_clicked = pyqtSignal()
+    settings_clicked = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -74,7 +75,7 @@ class HeaderBar(QFrame):
         self.vision_btn.setObjectName("visionToggleBtn")
         self.vision_btn.setCheckable(True)
         self.vision_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.vision_btn.setToolTip("Toggle Live Object Detection & Face Recognition (Ctrl+V)")
+        self.vision_btn.setToolTip("Toggle Live Object Detection & Face Recognition (Ctrl+Shift+V)")
         self.vision_btn.toggled.connect(self._on_vision_toggled)
         btn_layout.addWidget(self.vision_btn)
 
@@ -84,7 +85,7 @@ class HeaderBar(QFrame):
         self.listen_btn.setCheckable(True)
         self.listen_btn.setChecked(True)
         self.listen_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.listen_btn.setToolTip("Toggle Wake Word & Microphone Listening (Ctrl+Space)")
+        self.listen_btn.setToolTip("Toggle Wake Word & Microphone Listening")
         self.listen_btn.toggled.connect(self._on_listen_toggled)
         btn_layout.addWidget(self.listen_btn)
 
@@ -111,6 +112,13 @@ class HeaderBar(QFrame):
         self.diag_btn.clicked.connect(self.diagnostics_clicked.emit)
         btn_layout.addWidget(self.diag_btn)
 
+        # Settings Button
+        self.settings_btn = QPushButton("⚙️ Settings")
+        self.settings_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.settings_btn.setToolTip("Configure Audio, Voice, Vision & Device Settings (Ctrl+,)")
+        self.settings_btn.clicked.connect(self.settings_clicked.emit)
+        btn_layout.addWidget(self.settings_btn)
+
         layout.addLayout(btn_layout)
 
     def _on_vision_toggled(self, checked: bool):
@@ -131,6 +139,12 @@ class HeaderBar(QFrame):
         self.mute_btn.setText("🔇 Mute: ON" if checked else "🔊 Voice: ON")
         self.mute_toggled.emit(checked)
 
+    def set_mute_checked(self, checked: bool):
+        self.mute_btn.blockSignals(True)
+        self.mute_btn.setChecked(checked)
+        self.mute_btn.setText("🔇 Mute: ON" if checked else "🔊 Voice: ON")
+        self.mute_btn.blockSignals(False)
+
     def update_state(self, state: str):
         state = state.upper()
         self.orb.update_state(state)
@@ -147,6 +161,12 @@ class HeaderBar(QFrame):
         elif state == "WAKEWORD":
             self.status_pill.setText("● LISTENING FOR 'DHATRI'")
             self.status_pill.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: 700;")
+        elif state == "RECOVERING":
+            self.status_pill.setText("● RECONNECTING MIC...")
+            self.status_pill.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 700;")
+        elif state == "MIC_ERROR":
+            self.status_pill.setText("● MIC UNAVAILABLE")
+            self.status_pill.setStyleSheet("color: #ef4444; font-size: 11px; font-weight: 700;")
         else: # STANDBY
             self.status_pill.setText("● STANDBY")
             self.status_pill.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: 700;")

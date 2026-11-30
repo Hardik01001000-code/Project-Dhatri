@@ -1,11 +1,76 @@
 import html
 import datetime
+import re
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
     QScrollArea, QFrame, QPushButton, QApplication, QSizePolicy
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QSize
-from PyQt6.QtGui import QFont, QCursor
+from PyQt6.QtCore import Qt, pyqtSignal, QTimer
+from PyQt6.QtGui import QCursor
+
+class CodeCardWidget(QFrame):
+    """Sleek dark card for displaying syntax-formatted code snippets with a 1-click copy button."""
+    def __init__(self, code_text: str, language: str = "CODE", parent=None):
+        super().__init__(parent)
+        self.code_text = code_text.strip()
+        self.setStyleSheet("""
+            QFrame {
+                background-color: #070a12;
+                border: 1px solid rgba(56, 189, 248, 0.22);
+                border-radius: 8px;
+            }
+        """)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 8, 12, 10)
+        layout.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
+        lang_badge = QLabel(f"⌨️ {language.upper() if language else 'CODE'}")
+        lang_badge.setStyleSheet("color: #38bdf8; font-size: 10px; font-weight: 800; letter-spacing: 0.5px;")
+        hdr.addWidget(lang_badge)
+        hdr.addStretch(1)
+
+        copy_btn = QPushButton("Copy Code")
+        copy_btn.setFixedSize(70, 22)
+        copy_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        copy_btn.setStyleSheet("""
+            QPushButton {
+                background: rgba(255, 255, 255, 0.06);
+                color: #94a3b8;
+                border: 1px solid rgba(255, 255, 255, 0.1);
+                border-radius: 4px;
+                font-size: 10px;
+                font-weight: 600;
+                padding: 0px;
+            }
+            QPushButton:hover {
+                background: rgba(56, 189, 248, 0.2);
+                color: #ffffff;
+                border-color: #38bdf8;
+            }
+        """)
+        copy_btn.clicked.connect(lambda: self._copy(copy_btn))
+        hdr.addWidget(copy_btn)
+        layout.addLayout(hdr)
+
+        code_lbl = QLabel()
+        code_lbl.setWordWrap(True)
+        code_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        code_lbl.setText(self.code_text)
+        code_lbl.setStyleSheet("""
+            color: #e2e8f0;
+            font-family: 'Consolas', 'Courier New', monospace;
+            font-size: 12px;
+            line-height: 1.45;
+            padding: 4px 0px;
+        """)
+        layout.addWidget(code_lbl)
+
+    def _copy(self, btn):
+        QApplication.clipboard().setText(self.code_text)
+        btn.setText("Copied!")
+        QTimer.singleShot(1500, lambda: btn.setText("Copy Code"))
 
 class SuggestionChip(QPushButton):
     def __init__(self, text, icon="✦", parent=None):
@@ -54,8 +119,8 @@ class UserMessageWidget(QWidget):
         bubble_layout.setContentsMargins(16, 10, 16, 10)
         bubble_layout.setSpacing(4)
         
-        # Message text
-        text_label = QLabel(text)
+        # Message text (escape HTML to prevent angle brackets being interpreted as tags)
+        text_label = QLabel(html.escape(text))
         text_label.setWordWrap(True)
         text_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         text_label.setStyleSheet("color: #ffffff; font-size: 14px; font-weight: 500; line-height: 1.4;")
@@ -72,13 +137,14 @@ class UserMessageWidget(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
 class AiMessageWidget(QWidget):
-    def __init__(self, text, timestamp=None, parent=None):
+    def __init__(self, text="", timestamp=None, streaming=False, parent=None):
         super().__init__(parent)
+        self._raw_text = text or ""
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 6, 10, 6)
         layout.setSpacing(12)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-        
+
         # Avatar badge
         avatar = QLabel("✦")
         avatar.setFixedSize(32, 32)
@@ -93,7 +159,7 @@ class AiMessageWidget(QWidget):
             }
         """)
         layout.addWidget(avatar, alignment=Qt.AlignmentFlag.AlignTop)
-        
+
         bubble_container = QFrame()
         bubble_container.setStyleSheet("""
             QFrame {
@@ -102,26 +168,25 @@ class AiMessageWidget(QWidget):
                 border-radius: 16px;
             }
         """)
-        bubble_layout = QVBoxLayout(bubble_container)
-        bubble_layout.setContentsMargins(16, 12, 16, 12)
-        bubble_layout.setSpacing(6)
-        
+        self.bubble_layout = QVBoxLayout(bubble_container)
+        self.bubble_layout.setContentsMargins(16, 12, 16, 12)
+        self.bubble_layout.setSpacing(8)
+
         # Sender name & meta header
         header_layout = QHBoxLayout()
         header_layout.setContentsMargins(0, 0, 0, 0)
-        
+
         name_label = QLabel("DHATRI")
         name_label.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: 800; letter-spacing: 1px;")
         header_layout.addWidget(name_label)
-        
+
         time_str = timestamp or datetime.datetime.now().strftime("%I:%M %p")
         meta_label = QLabel(time_str)
         meta_label.setStyleSheet("color: #64748b; font-size: 10px;")
         header_layout.addWidget(meta_label)
-        
+
         header_layout.addStretch(1)
-        
-        # Copy button
+
         copy_btn = QPushButton("Copy")
         copy_btn.setFixedSize(45, 20)
         copy_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
@@ -139,24 +204,105 @@ class AiMessageWidget(QWidget):
                 color: #ffffff;
             }
         """)
-        copy_btn.clicked.connect(lambda: self._copy_to_clipboard(text, copy_btn))
+        copy_btn.clicked.connect(lambda: self._copy_to_clipboard(self._raw_text, copy_btn))
         header_layout.addWidget(copy_btn)
-        
-        bubble_layout.addLayout(header_layout)
-        
-        # Message text
-        text_label = QLabel()
-        text_label.setWordWrap(True)
-        text_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        
-        # Format text to look clean
-        escaped_text = html.escape(text).replace("\n", "<br>")
-        text_label.setText(f"<div style='color: #e2e8f0; font-size: 14px; line-height: 1.5;'>{escaped_text}</div>")
-        bubble_layout.addWidget(text_label)
-        
+
+        self.bubble_layout.addLayout(header_layout)
+        self._stream_label = None
+
+        if streaming:
+            self._stream_label = QLabel()
+            self._stream_label.setWordWrap(True)
+            self._stream_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            self._stream_label.setStyleSheet("color: #e2e8f0; font-size: 14px; line-height: 1.5;")
+            self._stream_label.setText(self._raw_text)
+            self.bubble_layout.addWidget(self._stream_label)
+        else:
+            self._render_content(self.bubble_layout, self._raw_text)
+
         layout.addWidget(bubble_container, stretch=1)
         layout.addStretch(0)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+
+    def update_streaming_text(self, text: str):
+        self._raw_text = text
+        if self._stream_label is not None:
+            self._stream_label.setText(html.escape(text).replace("\n", "<br>"))
+
+    def finalize_content(self, text: str):
+        self._raw_text = text
+        if self._stream_label is not None:
+            self.bubble_layout.removeWidget(self._stream_label)
+            self._stream_label.deleteLater()
+            self._stream_label = None
+        self._render_content(self.bubble_layout, text)
+
+    def _render_content(self, bubble_layout, text):
+        pattern = re.compile(r'```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```')
+        last_idx = 0
+        matches = list(pattern.finditer(text))
+        
+        if not matches:
+            lbl = QLabel()
+            lbl.setWordWrap(True)
+            lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            lbl.setText(self._format_markdown_prose(text))
+            bubble_layout.addWidget(lbl)
+            return
+
+        for match in matches:
+            start, end = match.span()
+            prose = text[last_idx:start]
+            if prose.strip():
+                lbl = QLabel()
+                lbl.setWordWrap(True)
+                lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                lbl.setText(self._format_markdown_prose(prose))
+                bubble_layout.addWidget(lbl)
+
+            lang = match.group(1) or "code"
+            code_content = match.group(2)
+            card = CodeCardWidget(code_content, lang)
+            bubble_layout.addWidget(card)
+            last_idx = end
+
+        remaining = text[last_idx:]
+        if remaining.strip():
+            lbl = QLabel()
+            lbl.setWordWrap(True)
+            lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            lbl.setText(self._format_markdown_prose(remaining))
+            bubble_layout.addWidget(lbl)
+
+    def _format_markdown_prose(self, text: str) -> str:
+        s = html.escape(text)
+        # Bold **text**
+        s = re.sub(r'\*\*([^*]+)\*\*', r'<b style="color: #ffffff;">\1</b>', s)
+        # Italic *text*
+        s = re.sub(r'(?<!\*)\*([^*]+)\*(?!\*)', r'<i style="color: #c4b5fd;">\1</i>', s)
+        # Inline code `code`
+        s = re.sub(
+            r'`([^`]+)`',
+            r'<code style="background: rgba(56, 189, 248, 0.12); color: #38bdf8; padding: 2px 6px; border-radius: 4px; font-family: Consolas, monospace; font-size: 13px;">\1</code>',
+            s
+        )
+        # Bullet points & numbers
+        lines = s.split('\n')
+        formatted_lines = []
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith('- ') or stripped.startswith('* '):
+                content = stripped[2:]
+                formatted_lines.append(f'<span style="color: #818cf8;">•</span> {content}')
+            elif re.match(r'^\d+\.\s+', stripped):
+                parts = stripped.split('.', 1)
+                num = parts[0]
+                content = parts[1].strip() if len(parts) > 1 else ""
+                formatted_lines.append(f'<b style="color: #38bdf8;">{num}.</b> {content}')
+            else:
+                formatted_lines.append(line)
+        joined = "<br>".join(formatted_lines)
+        return f"<div style='color: #e2e8f0; font-size: 14px; line-height: 1.5;'>{joined}</div>"
 
     def _copy_to_clipboard(self, text, btn):
         clipboard = QApplication.clipboard()
@@ -345,7 +491,56 @@ class ChatView(QWidget):
         main_layout.addWidget(self.scroll_area)
         
         self.thinking_widget = None
+        self.streaming_widget = None
+        self._stream_buffer = ""
+        self._stream_flush_timer = QTimer(self)
+        self._stream_flush_timer.setSingleShot(True)
+        self._stream_flush_timer.setInterval(45)
+        self._stream_flush_timer.timeout.connect(self._flush_stream_buffer)
         self.has_messages = False
+
+    def append_ai_stream_token(self, token: str):
+        if not token:
+            return
+        if not self.has_messages:
+            self.welcome_hero.hide()
+            self.has_messages = True
+        self.hide_thinking()
+
+        if self.streaming_widget is None:
+            self._stream_buffer = ""
+            self.streaming_widget = AiMessageWidget("", streaming=True)
+            idx = max(0, self.chat_layout.count() - 1)
+            self.chat_layout.insertWidget(idx, self.streaming_widget)
+
+        self._stream_buffer += token
+        if not self._stream_flush_timer.isActive():
+            self._stream_flush_timer.start()
+
+    def _flush_stream_buffer(self):
+        if self.streaming_widget is not None:
+            self.streaming_widget.update_streaming_text(self._stream_buffer)
+            sb = self.scroll_area.verticalScrollBar()
+            sb.setValue(sb.maximum())
+
+    def finish_ai_stream(self, text: str):
+        self._stream_flush_timer.stop()
+        self.hide_thinking()
+        if self.streaming_widget is not None:
+            self.streaming_widget.finalize_content(text)
+            self.streaming_widget = None
+            self._stream_buffer = ""
+            self._scroll_to_bottom()
+        else:
+            self.add_ai_message(text)
+
+    def discard_ai_stream(self):
+        self._stream_flush_timer.stop()
+        self._stream_buffer = ""
+        if self.streaming_widget is not None:
+            self.chat_layout.removeWidget(self.streaming_widget)
+            self.streaming_widget.deleteLater()
+            self.streaming_widget = None
 
     def add_user_message(self, text: str):
         if not self.has_messages:
@@ -393,20 +588,26 @@ class ChatView(QWidget):
             self.thinking_widget = None
 
     def clear_chat(self):
-        # Remove all message widgets except stretch
-        while self.chat_layout.count() > 1:
-            item = self.chat_layout.takeAt(0)
-            widget = item.widget()
-            if widget:
-                if widget == self.welcome_hero:
-                    continue
-                widget.deleteLater()
-                
+        self.discard_ai_stream()
         self.hide_thinking()
+        # Remove all message widgets but preserve welcome_hero and trailing stretch
+        items_to_remove = []
+        for i in range(self.chat_layout.count()):
+            item = self.chat_layout.itemAt(i)
+            widget = item.widget() if item else None
+            if widget and widget != self.welcome_hero:
+                items_to_remove.append(widget)
+        for widget in items_to_remove:
+            self.chat_layout.removeWidget(widget)
+            widget.deleteLater()
         self.welcome_hero.show()
         self.has_messages = False
 
     def _scroll_to_bottom(self):
-        QTimer.singleShot(40, lambda: self.scroll_area.verticalScrollBar().setValue(
-            self.scroll_area.verticalScrollBar().maximum()
-        ))
+        # Use two-stage scroll: immediate attempt + delayed attempt for layout-heavy messages
+        def _do_scroll():
+            self.scroll_area.verticalScrollBar().setValue(
+                self.scroll_area.verticalScrollBar().maximum()
+            )
+        QTimer.singleShot(30, _do_scroll)
+        QTimer.singleShot(120, _do_scroll)

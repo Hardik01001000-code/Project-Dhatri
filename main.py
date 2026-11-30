@@ -9,10 +9,6 @@ if os.path.exists(venv_python) and sys.executable.lower() != venv_python.lower()
     sys.exit(subprocess.call([venv_python] + sys.argv))
 # ----------------------------------------------
 
-import os
-import sys
-import subprocess
-
 # Test if the CUDA environment is fully working in an isolated subprocess
 # If the user is missing DLLs like cublas64_12.dll, this will fail and we can safely fallback to CPU
 # BEFORE we import torch in the main process (torch only reads CUDA_VISIBLE_DEVICES at import time).

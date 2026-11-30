@@ -1,11 +1,7 @@
 import math
-import numpy as np
 from PyQt6.QtWidgets import QWidget
 from PyQt6.QtCore import Qt, QTimer, pyqtSlot, QPointF
-from PyQt6.QtGui import (
-    QPainter, QColor, QPen, QRadialGradient, QLinearGradient, 
-    QPainterPath, QBrush
-)
+from PyQt6.QtGui import QPainter, QColor, QPen, QRadialGradient, QBrush
 
 class AiOrbWidget(QWidget):
     """
@@ -58,7 +54,8 @@ class AiOrbWidget(QWidget):
         self.angle_slow = (self.angle_slow + 1.5) % 360.0
         
         # Smooth RMS volume interpolation (spring/decay easing)
-        target_rms = min(1.0, self.rms * 12.0)
+        # RMS input is raw 16-bit PCM (range ~0-4000+), normalize to 0.0-1.0
+        target_rms = min(1.0, self.rms / 3000.0)
         if target_rms > self.smoothed_rms:
             self.smoothed_rms += (target_rms - self.smoothed_rms) * 0.4
         else:
@@ -89,6 +86,10 @@ class AiOrbWidget(QWidget):
             self._paint_speaking(painter, center, base_radius)
         elif self.state == "WAKEWORD":
             self._paint_wakeword(painter, center, base_radius)
+        elif self.state == "RECOVERING":
+            self._paint_recovering(painter, center, base_radius)
+        elif self.state == "MIC_ERROR":
+            self._paint_error(painter, center, base_radius)
         else: # STANDBY / IDLE
             self._paint_idle(painter, center, base_radius)
 
@@ -235,3 +236,18 @@ class AiOrbWidget(QWidget):
             painter.drawEllipse(center, r, r)
             
         self._paint_core_orb(painter, center, cur_radius, core_c, rim_c, glow_alpha=150)
+
+    def _paint_recovering(self, painter: QPainter, center: QPointF, base_radius: float):
+        pulse = (math.sin(self.time * 4.0) + 1.0) / 2.0
+        cur_radius = base_radius * (0.9 + 0.1 * pulse)
+        core_c = QColor(217, 119, 6)    # Amber
+        rim_c = QColor(251, 191, 36)
+        painter.setPen(QPen(QColor(251, 191, 36, int(70 + 80 * pulse)), 1.5))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(center, cur_radius * 1.45, cur_radius * 1.45)
+        self._paint_core_orb(painter, center, cur_radius, core_c, rim_c, glow_alpha=90 + 40 * pulse)
+
+    def _paint_error(self, painter: QPainter, center: QPointF, base_radius: float):
+        core_c = QColor(185, 28, 28)    # Deep Red
+        rim_c = QColor(239, 68, 68)
+        self._paint_core_orb(painter, center, base_radius * 0.92, core_c, rim_c, glow_alpha=95)

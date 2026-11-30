@@ -1,0 +1,971 @@
+import os
+import glob
+import json
+from PyQt6.QtWidgets import (
+    QDialog, QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
+    QPushButton, QTabWidget, QComboBox, QSlider, QSpinBox, 
+    QCheckBox, QFileDialog, QFrame, QMessageBox, QLineEdit
+)
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QCursor
+from config_manager import config, DEFAULT_CONFIG
+
+class SettingsDialog(QDialog):
+    settings_applied = pyqtSignal(dict)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Dhatri — Preferences & Hardware Settings")
+        self.resize(620, 660)
+        self.setMinimumSize(560, 600)
+        
+        self.setStyleSheet("""
+            QDialog {
+                background-color: #0c0f17;
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                border-radius: 14px;
+            }
+            QLabel {
+                color: #e2e8f0;
+                font-family: 'Segoe UI', 'Inter', sans-serif;
+                font-size: 13px;
+            }
+            QTabWidget::pane {
+                border: 1px solid rgba(255, 255, 255, 0.08);
+                background-color: #111625;
+                border-radius: 10px;
+                padding: 12px;
+            }
+            QTabBar::tab {
+                background: rgba(255, 255, 255, 0.04);
+                color: #94a3b8;
+                padding: 8px 16px;
+                border-top-left-radius: 8px;
+                border-top-right-radius: 8px;
+                margin-right: 4px;
+                font-weight: 600;
+                font-size: 12px;
+            }
+            QTabBar::tab:selected {
+                background: #111625;
+                color: #38bdf8;
+                border: 1px solid rgba(56, 189, 248, 0.3);
+                border-bottom: none;
+            }
+            QComboBox, QSpinBox {
+                background-color: #1a2236;
+                color: #ffffff;
+                border: 1px solid rgba(255, 255, 255, 0.15);
+                border-radius: 6px;
+                padding: 6px 10px;
+                font-size: 12px;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #1a2236;
+                color: #ffffff;
+                selection-background-color: #4f46e5;
+                border: 1px solid rgba(255, 255, 255, 0.2);
+            }
+            QLineEdit {
+                background-color: #1a2236;
+                color: #ffffff;
+                border: 1px solid rgba(255, 255, 255, 0.15);
+                border-radius: 6px;
+                padding: 6px 10px;
+                font-size: 12px;
+            }
+            QLineEdit:disabled {
+                color: #64748b;
+                background-color: #0f1420;
+            }
+            QSlider::groove:horizontal {
+                height: 6px;
+                background: #1e293b;
+                border-radius: 3px;
+            }
+            QSlider::sub-page:horizontal {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366f1, stop:1 #38bdf8);
+                border-radius: 3px;
+            }
+            QSlider::handle:horizontal {
+                background: #ffffff;
+                border: 1px solid #38bdf8;
+                width: 16px;
+                margin-top: -5px;
+                margin-bottom: -5px;
+                border-radius: 8px;
+            }
+            QCheckBox {
+                color: #e2e8f0;
+                font-size: 13px;
+                spacing: 8px;
+            }
+            QCheckBox::indicator {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                border: 1px solid rgba(255, 255, 255, 0.2);
+                background-color: #1a2236;
+            }
+            QCheckBox::indicator:checked {
+                background-color: #4f46e5;
+                border-color: #818cf8;
+            }
+        """)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(16)
+
+        # Header Title
+        title_box = QHBoxLayout()
+        title_lbl = QLabel("⚙️ Settings & Device Configuration")
+        title_lbl.setStyleSheet("font-size: 16px; font-weight: 800; color: #ffffff;")
+        title_box.addWidget(title_lbl)
+        title_box.addStretch(1)
+        layout.addLayout(title_box)
+
+        # Tabs
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs, stretch=1)
+
+        # 1. Audio Tab
+        self.audio_tab = self._create_audio_tab()
+        self.tabs.addTab(self.audio_tab, "🎙️ Audio")
+
+        # 2. Voice Tab
+        self.voice_tab = self._create_voice_tab()
+        self.tabs.addTab(self.voice_tab, "🔊 Voice")
+
+        # 3. Vision Tab
+        self.vision_tab = self._create_vision_tab()
+        self.tabs.addTab(self.vision_tab, "👁️ Vision")
+
+        # 4. Brain Tab
+        self.brain_tab = self._create_brain_tab()
+        self.tabs.addTab(self.brain_tab, "🧠 Brain")
+
+        # 5. General Tab
+        self.general_tab = self._create_general_tab()
+        self.tabs.addTab(self.general_tab, "⚡ General")
+
+        # Bottom Buttons
+        btn_layout = QHBoxLayout()
+        btn_layout.setSpacing(10)
+
+        reset_btn = QPushButton("Reset Defaults")
+        reset_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        reset_btn.setStyleSheet("""
+            QPushButton {
+                background: rgba(255, 255, 255, 0.05);
+                color: #94a3b8;
+                border: 1px solid rgba(255, 255, 255, 0.1);
+                border-radius: 6px;
+                padding: 6px 14px;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                color: #ef4444;
+                border-color: #ef4444;
+            }
+        """)
+        reset_btn.clicked.connect(self._reset_defaults)
+        btn_layout.addWidget(reset_btn)
+
+        btn_layout.addStretch(1)
+
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        cancel_btn.setStyleSheet("""
+            QPushButton {
+                background: rgba(255, 255, 255, 0.05);
+                color: #cbd5e1;
+                border: 1px solid rgba(255, 255, 255, 0.1);
+                border-radius: 6px;
+                padding: 6px 16px;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background: rgba(255, 255, 255, 0.1);
+            }
+        """)
+        cancel_btn.clicked.connect(self.reject)
+        btn_layout.addWidget(cancel_btn)
+
+        save_btn = QPushButton("Save & Apply")
+        save_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        save_btn.setStyleSheet("""
+            QPushButton {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #6366f1, stop:1 #8b5cf6);
+                color: #ffffff;
+                font-weight: bold;
+                border-radius: 6px;
+                padding: 6px 20px;
+                border: none;
+            }
+            QPushButton:hover {
+                background: #4f46e5;
+            }
+        """)
+        save_btn.clicked.connect(self._save_and_apply)
+        btn_layout.addWidget(save_btn)
+
+        layout.addLayout(btn_layout)
+
+    def _create_audio_tab(self) -> QWidget:
+        tab = QWidget()
+        vbox = QVBoxLayout(tab)
+        vbox.setSpacing(14)
+
+        # Input Device (Microphone)
+        vbox.addWidget(QLabel("<b>Microphone Input Device:</b>"))
+        self.input_combo = QComboBox()
+        self.input_combo.addItem("Auto (Recommended Physical Mic)", None)
+
+        try:
+            from listen_microservice.stream_manager import is_virtual_device
+        except Exception:
+            def is_virtual_device(name: str) -> bool:
+                return any(k in (name or "").lower() for k in ("wo mic", "cable", "virtual", "mapper"))
+
+        saved_name = config.get("audio", "input_device_name")
+        saved_host = config.get("audio", "input_device_host_api")
+        saved_input = config.get("audio", "input_device_index")
+        matched_combo_idx = -1
+
+        try:
+            import sounddevice as sd
+            devices = sd.query_devices()
+            seen = set()
+            for i, d in enumerate(devices):
+                if d["max_input_channels"] > 0:
+                    raw_name = str(d["name"])
+                    host_api = int(d["hostapi"])
+                    key = f"{raw_name} ({host_api})"
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    is_virt = is_virtual_device(raw_name)
+                    label = f"{raw_name} (API {host_api}){' [Virtual]' if is_virt else ''}"
+                    payload = {
+                        "index": i,
+                        "name": raw_name,
+                        "hostapi": host_api,
+                        "is_virtual": is_virt,
+                    }
+                    self.input_combo.addItem(label, payload)
+                    combo_pos = self.input_combo.count() - 1
+                    if saved_name and raw_name.lower().startswith(saved_name.lower()):
+                        if saved_host is None or host_api == int(saved_host):
+                            matched_combo_idx = combo_pos
+                    elif matched_combo_idx < 0 and saved_input is not None and i == int(saved_input) and not is_virt:
+                        matched_combo_idx = combo_pos
+        except Exception as e:
+            print(f"[Settings] Error querying input devices: {e}")
+
+        if matched_combo_idx >= 0:
+            self.input_combo.setCurrentIndex(matched_combo_idx)
+
+        vbox.addWidget(self.input_combo)
+
+        # Wake Word Model
+        vbox.addWidget(QLabel("<b>Wake Word Model:</b>"))
+        self.ww_model_combo = QComboBox()
+        model_options = [
+            ("Custom 'Dhatri' (dhatri.onnx)", "dhatri.onnx"),
+            ("Built-in 'Hey Jarvis' (High Accuracy)", "hey_jarvis"),
+            ("Built-in 'Alexa'", "alexa"),
+            ("Built-in 'Hey Mycroft'", "hey_mycroft"),
+        ]
+        for label, val in model_options:
+            self.ww_model_combo.addItem(label, val)
+        saved_model = config.get("audio", "wake_word_model", "dhatri.onnx")
+        m_idx = self.ww_model_combo.findData(saved_model)
+        if m_idx >= 0:
+            self.ww_model_combo.setCurrentIndex(m_idx)
+        vbox.addWidget(self.ww_model_combo)
+
+        # Output Device (Speakers)
+        vbox.addWidget(QLabel("<b>Speaker Output Device:</b>"))
+        self.output_combo = QComboBox()
+        self.output_combo.addItem("System Default", None)
+        try:
+            import sounddevice as sd
+            devices = sd.query_devices()
+            seen = set()
+            for i, d in enumerate(devices):
+                if d['max_output_channels'] > 0:
+                    name = f"{d['name']} ({d['hostapi']})"
+                    if name not in seen:
+                        seen.add(name)
+                        self.output_combo.addItem(name, i)
+        except Exception as e:
+            print(f"[Settings] Error querying output devices: {e}")
+
+        saved_output = config.get("audio", "output_device_index")
+        if saved_output is not None:
+            idx = self.output_combo.findData(int(saved_output))
+            if idx >= 0:
+                self.output_combo.setCurrentIndex(idx)
+
+        vbox.addWidget(self.output_combo)
+
+        # Wake Word Sensitivity
+        ww_val = config.get("audio", "wake_word_threshold", 0.3)
+        self.ww_lbl = QLabel(f"<b>Wake Word Sensitivity Threshold:</b> {ww_val:.2f} (Lower = More Sensitive)")
+        vbox.addWidget(self.ww_lbl)
+
+        self.ww_slider = QSlider(Qt.Orientation.Horizontal)
+        self.ww_slider.setRange(10, 80)
+        self.ww_slider.setValue(int(ww_val * 100))
+        self.ww_slider.valueChanged.connect(
+            lambda v: self.ww_lbl.setText(f"<b>Wake Word Sensitivity Threshold:</b> {v/100.0:.2f} (Lower = More Sensitive)")
+        )
+        vbox.addWidget(self.ww_slider)
+
+        # Silence Duration Threshold
+        silence_val = config.get("audio", "silence_threshold", 1.2)
+        self.silence_lbl = QLabel(f"<b>Silence Stop Threshold:</b> {silence_val:.1f}s")
+        vbox.addWidget(self.silence_lbl)
+
+        self.silence_slider = QSlider(Qt.Orientation.Horizontal)
+        self.silence_slider.setRange(8, 30)  # 0.8s to 3.0s
+        self.silence_slider.setValue(int(silence_val * 10))
+        self.silence_slider.valueChanged.connect(
+            lambda v: self.silence_lbl.setText(f"<b>Silence Stop Threshold:</b> {v/10.0:.1f}s")
+        )
+        vbox.addWidget(self.silence_slider)
+
+        self.barge_in_check = QCheckBox(
+            "Allow Wake-Word Barge-In while Dhatri speaks (best with headphones)"
+        )
+        self.barge_in_check.setChecked(config.get("audio", "barge_in_enabled", False))
+        vbox.addWidget(self.barge_in_check)
+
+        vbox.addStretch(1)
+        return tab
+
+    def _create_voice_tab(self) -> QWidget:
+        tab = QWidget()
+        vbox = QVBoxLayout(tab)
+        vbox.setSpacing(14)
+
+        vbox.addWidget(QLabel("<b>Reference Voice for Cloning:</b>"))
+        voice_row = QHBoxLayout()
+        self.voice_combo = QComboBox()
+
+        # Scan speak_microservice for wav files
+        speak_dir = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+            "speak_microservice"
+        )
+        wav_files = glob.glob(os.path.join(speak_dir, "*.wav"))
+        for wav in wav_files:
+            fname = os.path.basename(wav)
+            self.voice_combo.addItem(fname, wav)
+
+        saved_voice = config.get("voice", "default_voice", "default_voice.wav")
+        idx = self.voice_combo.findText(saved_voice)
+        if idx >= 0:
+            self.voice_combo.setCurrentIndex(idx)
+        elif os.path.exists(saved_voice):
+            self.voice_combo.addItem(os.path.basename(saved_voice), saved_voice)
+            self.voice_combo.setCurrentIndex(self.voice_combo.count() - 1)
+
+        voice_row.addWidget(self.voice_combo, stretch=1)
+
+        browse_btn = QPushButton("📁 Browse...")
+        browse_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        browse_btn.setStyleSheet("padding: 6px 12px; background: #1a2236; color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 6px;")
+        browse_btn.clicked.connect(self._browse_voice_file)
+        voice_row.addWidget(browse_btn)
+
+        vbox.addLayout(voice_row)
+
+        # Voice Speech Speed
+        speed_val = config.get("voice", "speed", 1.0)
+        self.speed_lbl = QLabel(f"<b>Speech Speed:</b> {speed_val:.1f}x")
+        vbox.addWidget(self.speed_lbl)
+
+        self.speed_slider = QSlider(Qt.Orientation.Horizontal)
+        self.speed_slider.setRange(8, 14)  # 0.8x to 1.4x
+        self.speed_slider.setValue(int(speed_val * 10))
+        self.speed_slider.valueChanged.connect(
+            lambda v: self.speed_lbl.setText(f"<b>Speech Speed:</b> {v/10.0:.1f}x")
+        )
+        vbox.addWidget(self.speed_slider)
+
+        notice = QLabel("💡 <i>Tip: Reference audio should be 5–15 seconds of clean, clear speech with minimal background noise.</i>")
+        notice.setWordWrap(True)
+        notice.setStyleSheet("color: #64748b; font-size: 12px; margin-top: 10px;")
+        vbox.addWidget(notice)
+
+        vbox.addStretch(1)
+        return tab
+
+    def _browse_voice_file(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "Select Reference Voice Audio", "", "Audio Files (*.wav *.mp3 *.ogg)"
+        )
+        if file_path:
+            name = os.path.basename(file_path)
+            idx = self.voice_combo.findData(file_path)
+            if idx >= 0:
+                self.voice_combo.setCurrentIndex(idx)
+            else:
+                self.voice_combo.addItem(f"Custom: {name}", file_path)
+                self.voice_combo.setCurrentIndex(self.voice_combo.count() - 1)
+
+    def _create_vision_tab(self) -> QWidget:
+        tab = QWidget()
+        vbox = QVBoxLayout(tab)
+        vbox.setSpacing(14)
+
+        # Camera Device Index
+        vbox.addWidget(QLabel("<b>Camera Device Index:</b>"))
+        cam_row = QHBoxLayout()
+        self.cam_spin = QSpinBox()
+        self.cam_spin.setRange(0, 8)
+        self.cam_spin.setValue(config.get("vision", "camera_index", 0))
+        self.cam_spin.setFixedWidth(80)
+        cam_row.addWidget(self.cam_spin)
+        cam_note = QLabel("<i>(0 is usually built-in laptop camera; 1+ is external USB or OBS)</i>")
+        cam_note.setStyleSheet("color: #64748b; font-size: 11px;")
+        cam_row.addWidget(cam_note)
+        cam_row.addStretch(1)
+        vbox.addLayout(cam_row)
+
+        # Object Detection Model Tier
+        vbox.addWidget(QLabel("<b>Object Detection Model (FP16 CUDA):</b>"))
+        self.yolo_model_combo = QComboBox()
+        yolo_options = [
+            ("YOLOE-26m (Open-Vocab) — Desk & Everyday Objects (~252 MB VRAM)", "yoloe-26m-seg.pt"),
+            ("YOLOE-26s (Open-Vocab Fast) — Low VRAM (~116 MB VRAM)", "yoloe-26s-seg.pt"),
+            ("YOLO26m (Closed COCO-80) — Max COCO Precision (~160 MB VRAM)", "yolo26m.pt"),
+            ("YOLO26s (Closed COCO-80) — Fast COCO (~95 MB VRAM)", "yolo26s.pt"),
+        ]
+        for label, val in yolo_options:
+            self.yolo_model_combo.addItem(label, val)
+        saved_yolo = config.get("vision", "yolo_model", "yoloe-26m-seg.pt")
+        y_idx = self.yolo_model_combo.findData(saved_yolo)
+        if y_idx >= 0:
+            self.yolo_model_combo.setCurrentIndex(y_idx)
+        self._last_model_is_yoloe = "yoloe" in str(
+            self.yolo_model_combo.currentData() or saved_yolo
+        ).lower()
+        vbox.addWidget(self.yolo_model_combo)
+
+        # Open-Vocabulary Target Classes (YOLOE-26 only)
+        vbox.addWidget(QLabel("<b>Open-Vocab Target Classes (YOLOE-26):</b>"))
+        vocab_row = QHBoxLayout()
+        vocab_row.setSpacing(6)
+        self.open_vocab_edit = QLineEdit()
+        self.open_vocab_edit.setPlaceholderText(
+            "Built-in preset (55 indoor/desk classes) — or comma-separated list"
+        )
+        saved_vocab = config.get("vision", "open_vocab_classes", [])
+        if isinstance(saved_vocab, list) and saved_vocab:
+            self.open_vocab_edit.setText(", ".join(str(x) for x in saved_vocab))
+        elif isinstance(saved_vocab, str) and saved_vocab.strip():
+            self.open_vocab_edit.setText(saved_vocab.strip())
+        vocab_row.addWidget(self.open_vocab_edit, stretch=1)
+
+        self.prefill_vocab_btn = QPushButton("Prefill Preset")
+        self.prefill_vocab_btn.setToolTip("Populate built-in 55 indoor/desk classes for editing")
+        self.prefill_vocab_btn.setStyleSheet(
+            "background: #1e293b; color: #cbd5e1; border-radius: 6px; padding: 6px 10px; font-size: 11px;"
+        )
+        self.prefill_vocab_btn.clicked.connect(self._prefill_open_vocab_preset)
+        vocab_row.addWidget(self.prefill_vocab_btn)
+
+        self.clear_vocab_btn = QPushButton("Reset")
+        self.clear_vocab_btn.setToolTip("Revert to built-in 55-class preset")
+        self.clear_vocab_btn.setStyleSheet(
+            "background: #1e293b; color: #cbd5e1; border-radius: 6px; padding: 6px 10px; font-size: 11px;"
+        )
+        self.clear_vocab_btn.clicked.connect(self.open_vocab_edit.clear)
+        vocab_row.addWidget(self.clear_vocab_btn)
+        vbox.addLayout(vocab_row)
+
+        # Detection Resolution (imgsz)
+        vbox.addWidget(QLabel("<b>Object Detection Resolution:</b>"))
+        self.yolo_imgsz_combo = QComboBox()
+        imgsz_options = [
+            ("640px — Recommended for YOLOE Open-Vocab / Low VRAM", 640),
+            ("800px — High Precision (~162–294 MB VRAM)", 800),
+            ("960px — Max Small-Object Detail (Recommended for YOLO26 COCO)", 960),
+        ]
+        for label, val in imgsz_options:
+            self.yolo_imgsz_combo.addItem(label, val)
+        saved_imgsz = int(
+            config.get("vision", "yolo_imgsz", 640 if self._last_model_is_yoloe else 960)
+        )
+        sz_idx = self.yolo_imgsz_combo.findData(saved_imgsz)
+        if sz_idx >= 0:
+            self.yolo_imgsz_combo.setCurrentIndex(sz_idx)
+        vbox.addWidget(self.yolo_imgsz_combo)
+
+        self.yolo_model_combo.currentIndexChanged.connect(self._on_yolo_model_changed)
+        self._sync_open_vocab_controls(self._last_model_is_yoloe)
+
+        # Frame Skip (Laptop Battery & Heat Saver)
+        skip_val = config.get("vision", "inference_frame_skip", 4)
+        self.skip_lbl = QLabel(f"<b>Inference Frame Skip:</b> Every {skip_val} frames")
+        vbox.addWidget(self.skip_lbl)
+
+        self.skip_slider = QSlider(Qt.Orientation.Horizontal)
+        self.skip_slider.setRange(1, 16)
+        self.skip_slider.setValue(skip_val)
+        self.skip_slider.valueChanged.connect(
+            lambda v: self.skip_lbl.setText(f"<b>Inference Frame Skip:</b> Every {v} frames")
+        )
+        vbox.addWidget(self.skip_slider)
+
+        # Object Confidence Threshold
+        conf_val = config.get("vision", "yolo_conf_threshold", 0.45)
+        self.yolo_conf_lbl = QLabel(
+            f"<b>Object Confidence Threshold:</b> {conf_val:.2f} (Higher = Fewer False Positives)"
+        )
+        vbox.addWidget(self.yolo_conf_lbl)
+
+        self.yolo_conf_slider = QSlider(Qt.Orientation.Horizontal)
+        self.yolo_conf_slider.setRange(30, 75)
+        self.yolo_conf_slider.setValue(int(round(conf_val * 100)))
+        self.yolo_conf_slider.valueChanged.connect(
+            lambda v: self.yolo_conf_lbl.setText(
+                f"<b>Object Confidence Threshold:</b> {v/100.0:.2f} (Higher = Fewer False Positives)"
+            )
+        )
+        vbox.addWidget(self.yolo_conf_slider)
+
+        # Face Recognition Similarity Threshold (ArcFace Cosine Similarity)
+        sim_val = config.get("vision", "face_similarity_threshold", 0.40)
+        self.tol_lbl = QLabel(
+            f"<b>Face Recognition Strictness (Min Similarity):</b> {sim_val:.2f} (Higher = Stricter)"
+        )
+        vbox.addWidget(self.tol_lbl)
+
+        self.tol_slider = QSlider(Qt.Orientation.Horizontal)
+        self.tol_slider.setRange(30, 55)
+        self.tol_slider.setValue(int(round(sim_val * 100)))
+        self.tol_slider.valueChanged.connect(
+            lambda v: self.tol_lbl.setText(
+                f"<b>Face Recognition Strictness (Min Similarity):</b> {v/100.0:.2f} (Higher = Stricter)"
+            )
+        )
+        vbox.addWidget(self.tol_slider)
+
+        # Face Enrollment Management
+        face_mgr_row = QHBoxLayout()
+        face_mgr_row.setSpacing(10)
+        self.enroll_faces_btn = QPushButton("👤 Enroll / Manage Known Faces...")
+        self.enroll_faces_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.enroll_faces_btn.setStyleSheet(
+            "QPushButton { background: rgba(16, 185, 129, 0.15); color: #6ee7b7; "
+            "border: 1px solid rgba(16, 185, 129, 0.35); border-radius: 6px; "
+            "padding: 7px 14px; font-weight: 600; }"
+            "QPushButton:hover { background: rgba(16, 185, 129, 0.28); color: #ffffff; }"
+        )
+        self.enroll_faces_btn.clicked.connect(self._open_face_enrollment)
+        face_mgr_row.addWidget(self.enroll_faces_btn)
+
+        self.enrolled_count_lbl = QLabel(self._format_known_faces_summary())
+        self.enrolled_count_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        face_mgr_row.addWidget(self.enrolled_count_lbl)
+        face_mgr_row.addStretch(1)
+        vbox.addLayout(face_mgr_row)
+
+        battery_tip = QLabel("💡 <b>Tip:</b> <b>YOLOE-26m</b> detects 55+ everyday objects (glasses, mugs, headphones, keys) with <b>0 MB CLIP VRAM</b> via CPU-cached text embeddings; face recognition runs on CPU.")
+        battery_tip.setWordWrap(True)
+        battery_tip.setStyleSheet("background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.25); border-radius: 6px; padding: 8px; color: #6ee7b7; font-size: 11px;")
+        vbox.addWidget(battery_tip)
+
+        vbox.addStretch(1)
+        return tab
+
+    def _create_brain_tab(self) -> QWidget:
+        tab = QWidget()
+        vbox = QVBoxLayout(tab)
+        vbox.setSpacing(12)
+
+        # Model Selection (auto + installed Ollama models)
+        vbox.addWidget(QLabel("<b>Ollama LLM Model:</b>"))
+        self.brain_model_combo = QComboBox()
+        self.brain_model_combo.addItem(
+            "Auto (Hardware-Adaptive — fits 4 GB VRAM)", "auto"
+        )
+        known_choices = ["qwen3:1.7b", "qwen2.5:3b", "qwen3:4b", "qwen2.5:1.5b"]
+        installed: list[str] = []
+        try:
+            parent = self.parent()
+            if parent and getattr(parent, "brain_thread", None) and parent.brain_thread.engine:
+                installed = parent.brain_thread.engine.ollama.list_models()
+            else:
+                from brain.ollama_client import OllamaClient
+
+                url = str(config.get("brain", "ollama_url", "http://127.0.0.1:11434"))
+                cli = OllamaClient(base_url=url)
+                try:
+                    installed = cli.list_models()
+                finally:
+                    cli.close()
+            for m in installed:
+                if m not in known_choices:
+                    known_choices.append(m)
+        except Exception:
+            installed = []
+
+        for m in known_choices:
+            tag = " [Installed]" if m in installed else ""
+            self.brain_model_combo.addItem(f"{m}{tag}", m)
+
+        saved_model = str(config.get("brain", "model", "auto") or "auto")
+        m_idx = self.brain_model_combo.findData(saved_model)
+        if m_idx < 0:
+            self.brain_model_combo.addItem(saved_model, saved_model)
+            m_idx = self.brain_model_combo.count() - 1
+        self.brain_model_combo.setCurrentIndex(m_idx)
+        vbox.addWidget(self.brain_model_combo)
+
+        # Resource Profile & Thinking Mode Row
+        row = QHBoxLayout()
+        row.setSpacing(10)
+
+        prof_col = QVBoxLayout()
+        prof_col.addWidget(QLabel("<b>Resource Profile:</b>"))
+        self.brain_profile_combo = QComboBox()
+        for label, val in [
+            ("Auto (Live VRAM Guard)", "auto"),
+            ("Eco (1.5B–2B, Vision+TTS Safe)", "eco"),
+            ("Balanced (2.5B–3B, 2K–3K Ctx)", "balanced"),
+            ("Quality (4B, Full Reasoning)", "quality"),
+            ("CPU Only (Half Threads)", "cpu"),
+        ]:
+            self.brain_profile_combo.addItem(label, val)
+        p_idx = self.brain_profile_combo.findData(
+            config.get("brain", "resource_profile", "auto")
+        )
+        if p_idx >= 0:
+            self.brain_profile_combo.setCurrentIndex(p_idx)
+        prof_col.addWidget(self.brain_profile_combo)
+        row.addLayout(prof_col, stretch=1)
+
+        think_col = QVBoxLayout()
+        think_col.addWidget(QLabel("<b>Thinking Mode (Qwen 3):</b>"))
+        self.brain_think_combo = QComboBox()
+        for label, val in [
+            ("Auto (Analytical Only)", "auto"),
+            ("Off (Fastest Voice Reply)", "off"),
+            ("On (Always Reason First)", "on"),
+        ]:
+            self.brain_think_combo.addItem(label, val)
+        t_idx = self.brain_think_combo.findData(
+            config.get("brain", "thinking_mode", "auto")
+        )
+        if t_idx >= 0:
+            self.brain_think_combo.setCurrentIndex(t_idx)
+        think_col.addWidget(self.brain_think_combo)
+        row.addLayout(think_col, stretch=1)
+        vbox.addLayout(row)
+
+        # Context Window Cap
+        vbox.addWidget(QLabel("<b>Max Context Window (Tokens):</b>"))
+        self.brain_ctx_combo = QComboBox()
+        for label, val in [
+            ("1536 — Minimal VRAM", 1536),
+            ("2048 — Recommended (4 GB RTX 3050)", 2048),
+            ("3072 — Extended (Vision OFF)", 3072),
+            ("4096 — Max (May Spill on 4 GB VRAM)", 4096),
+        ]:
+            self.brain_ctx_combo.addItem(label, val)
+        c_idx = self.brain_ctx_combo.findData(int(config.get("brain", "num_ctx", 2048)))
+        if c_idx >= 0:
+            self.brain_ctx_combo.setCurrentIndex(c_idx)
+        vbox.addWidget(self.brain_ctx_combo)
+
+        # Toggles
+        self.brain_memory_check = QCheckBox(
+            "Enable 3-Tier Episodic Memory (ChromaDB + User Profile)"
+        )
+        self.brain_memory_check.setChecked(bool(config.get("brain", "memory_enabled", True)))
+        vbox.addWidget(self.brain_memory_check)
+
+        self.brain_offline_check = QCheckBox(
+            "Strict Offline Mode (Disable external Wikipedia web lookups)"
+        )
+        self.brain_offline_check.setChecked(bool(config.get("brain", "offline_mode", False)))
+        vbox.addWidget(self.brain_offline_check)
+
+        self.brain_lazy_tts_check = QCheckBox(
+            "Defer TTS GPU load when Voice is Muted (saves ~900 MB VRAM)"
+        )
+        self.brain_lazy_tts_check.setChecked(
+            bool(config.get("brain", "lazy_load_tts_when_muted", True))
+        )
+        vbox.addWidget(self.brain_lazy_tts_check)
+
+        self.brain_vlm_check = QCheckBox(
+            "Enable Level-2 Snapshot VLM on deep visual queries (swaps VRAM via Moondream)"
+        )
+        self.brain_vlm_check.setChecked(bool(config.get("brain", "allow_vision_vlm", False)))
+        vbox.addWidget(self.brain_vlm_check)
+
+        # Memory & Learnings Reset Controls
+        mem_row = QHBoxLayout()
+        clear_mem_btn = QPushButton("🧹 Clear Episodic Memory")
+        clear_mem_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        clear_mem_btn.setStyleSheet(
+            "background: rgba(239, 68, 68, 0.14); color: #fca5a5; "
+            "border: 1px solid rgba(239, 68, 68, 0.35); border-radius: 6px; padding: 6px 12px;"
+        )
+        clear_mem_btn.clicked.connect(self._clear_brain_episodic_memory)
+        mem_row.addWidget(clear_mem_btn)
+
+        clear_learn_btn = QPushButton("↺ Reset Learned Rules")
+        clear_learn_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        clear_learn_btn.setStyleSheet(
+            "background: rgba(255, 255, 255, 0.05); color: #cbd5e1; "
+            "border: 1px solid rgba(255, 255, 255, 0.15); border-radius: 6px; padding: 6px 12px;"
+        )
+        clear_learn_btn.clicked.connect(self._clear_brain_learnings)
+        mem_row.addWidget(clear_learn_btn)
+        mem_row.addStretch(1)
+        vbox.addLayout(mem_row)
+
+        vbox.addStretch(1)
+        return tab
+
+    def _clear_brain_episodic_memory(self):
+        reply = QMessageBox.question(
+            self,
+            "Clear Episodic Memory",
+            "Delete all long-term ChromaDB conversation memories?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            parent = self.parent()
+            if parent and getattr(parent, "brain_thread", None) and parent.brain_thread.engine:
+                cnt = parent.brain_thread.engine.memory.clear_episodic_memory()
+            else:
+                from brain.memory import MemoryManager
+
+                cnt = MemoryManager().clear_episodic_memory()
+            QMessageBox.information(self, "Memory Cleared", f"Removed {cnt} episodic memories.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Error", f"Could not clear memory: {exc}")
+
+    def _clear_brain_learnings(self):
+        reply = QMessageBox.question(
+            self,
+            "Reset Learned Rules",
+            "Clear all recorded behavioral rules from learnings.json?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            from brain.persona import clear_learnings
+
+            cnt = clear_learnings()
+            QMessageBox.information(self, "Rules Reset", f"Cleared {cnt} behavioral rules.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Error", f"Could not reset rules: {exc}")
+
+    def _create_general_tab(self) -> QWidget:
+        tab = QWidget()
+        vbox = QVBoxLayout(tab)
+        vbox.setSpacing(16)
+
+        self.auto_send_check = QCheckBox("Hands-Free Auto-Send: Automatically submit speech commands")
+        self.auto_send_check.setChecked(config.get("general", "auto_send", True))
+        vbox.addWidget(self.auto_send_check)
+
+        self.tray_check = QCheckBox("System Tray: Minimize to Windows system tray instead of closing")
+        self.tray_check.setChecked(config.get("general", "minimize_to_tray", False))
+        vbox.addWidget(self.tray_check)
+
+        shortcut_card = QFrame()
+        shortcut_card.setStyleSheet("background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px; padding: 12px;")
+        sc_layout = QVBoxLayout(shortcut_card)
+        sc_layout.addWidget(QLabel("<b>Keyboard Shortcuts Reference:</b>"))
+        
+        shortcuts = [
+            ("Ctrl + Space", "Toggle microphone wake word listening"),
+            ("Ctrl + Shift + V", "Toggle live camera Vision HUD"),
+            ("Ctrl + M", "Toggle voice output mute"),
+            ("Escape", "Instantly interrupt / stop voice speech"),
+            ("Ctrl + L", "Clear chat history"),
+            ("Ctrl + ,", "Open Settings dialog"),
+            ("F1 / Ctrl + I", "Open Hardware Diagnostics")
+        ]
+        for key, desc in shortcuts:
+            lbl = QLabel(f"<code>{key}</code> — <span style='color: #94a3b8;'>{desc}</span>")
+            lbl.setStyleSheet("font-size: 12px;")
+            sc_layout.addWidget(lbl)
+        
+        vbox.addWidget(shortcut_card)
+        vbox.addStretch(1)
+        return tab
+
+    def _sync_open_vocab_controls(self, is_yoloe: bool):
+        self.open_vocab_edit.setEnabled(is_yoloe)
+        self.prefill_vocab_btn.setEnabled(is_yoloe)
+        self.clear_vocab_btn.setEnabled(is_yoloe)
+
+    def _on_yolo_model_changed(self):
+        model_val = str(self.yolo_model_combo.currentData() or "")
+        is_yoloe = "yoloe" in model_val.lower()
+        self._sync_open_vocab_controls(is_yoloe)
+        if is_yoloe != getattr(self, "_last_model_is_yoloe", True):
+            target_sz = 640 if is_yoloe else 960
+            idx = self.yolo_imgsz_combo.findData(target_sz)
+            if idx >= 0:
+                self.yolo_imgsz_combo.setCurrentIndex(idx)
+            self._last_model_is_yoloe = is_yoloe
+
+    def _prefill_open_vocab_preset(self):
+        from vision_microservice.object_engine import DEFAULT_OPEN_VOCAB_CLASSES
+
+        self.open_vocab_edit.setText(", ".join(DEFAULT_OPEN_VOCAB_CLASSES))
+
+    @staticmethod
+    def _format_known_faces_summary() -> str:
+        root = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "vision_microservice", "known_faces")
+        )
+        if not os.path.isdir(root):
+            return "0 people enrolled"
+        valid_exts = (".png", ".jpg", ".jpeg", ".webp")
+        count = 0
+        for entry in os.listdir(root):
+            path = os.path.join(root, entry)
+            if os.path.isdir(path) and any(f.lower().endswith(valid_exts) for f in os.listdir(path)):
+                count += 1
+            elif entry.lower().endswith(valid_exts):
+                count += 1
+        return f"{count} {'person' if count == 1 else 'people'} enrolled"
+
+    def _open_face_enrollment(self):
+        from gui.components.face_enrollment_dialog import FaceEnrollmentDialog
+
+        dlg = FaceEnrollmentDialog(self)
+        dlg.faces_updated.connect(
+            lambda people, templates: self.enrolled_count_lbl.setText(
+                f"{people} {'person' if people == 1 else 'people'} ({templates} templates)"
+            )
+        )
+        dlg.exec()
+
+    def _reset_defaults(self):
+        reply = QMessageBox.question(
+            self, "Reset Settings", "Reset all settings to default values?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            config.config = json.loads(json.dumps(DEFAULT_CONFIG))
+            config.save()
+            self.accept()
+
+    def _save_and_apply(self):
+        # Audio
+        in_data = self.input_combo.currentData()
+        if isinstance(in_data, dict):
+            in_dev = in_data.get("index")
+            in_name = in_data.get("name")
+            in_host = in_data.get("hostapi")
+            if in_data.get("is_virtual"):
+                QMessageBox.warning(
+                    self,
+                    "Virtual Microphone Selected",
+                    f"'{in_name}' is a virtual/loopback device. Unless you route your "
+                    "mic through it, Dhatri will auto-fallback to your hardware microphone.",
+                )
+        else:
+            in_dev = None
+            in_name = None
+            in_host = None
+
+        out_dev = self.output_combo.currentData()
+        ww_thresh = self.ww_slider.value() / 100.0
+        silence_thresh = self.silence_slider.value() / 10.0
+        ww_model = self.ww_model_combo.currentData() or "dhatri.onnx"
+        barge_in = self.barge_in_check.isChecked()
+
+        config.update_section("audio", {
+            "input_device_index": in_dev,
+            "input_device_name": in_name,
+            "input_device_host_api": in_host,
+            "output_device_index": out_dev,
+            "wake_word_threshold": ww_thresh,
+            "silence_threshold": silence_thresh,
+            "wake_word_model": ww_model,
+            "barge_in_enabled": barge_in,
+        })
+
+        # Voice
+        voice_data = self.voice_combo.currentData() or self.voice_combo.currentText()
+        speed = self.speed_slider.value() / 10.0
+
+        config.update_section("voice", {
+            "default_voice": voice_data,
+            "speed": speed
+        })
+
+        # Vision
+        cam_idx = self.cam_spin.value()
+        yolo_model = self.yolo_model_combo.currentData() or "yoloe-26m-seg.pt"
+        yolo_imgsz = int(
+            self.yolo_imgsz_combo.currentData()
+            or (640 if "yoloe" in str(yolo_model).lower() else 960)
+        )
+        raw_vocab = self.open_vocab_edit.text().strip()
+        if raw_vocab:
+            vocab_list = []
+            seen = set()
+            for tok in raw_vocab.split(","):
+                item = " ".join(tok.strip().split())
+                if item and item.lower() not in seen:
+                    seen.add(item.lower())
+                    vocab_list.append(item)
+        else:
+            vocab_list = []
+        frame_skip = self.skip_slider.value()
+        yolo_conf = self.yolo_conf_slider.value() / 100.0
+        face_sim = self.tol_slider.value() / 100.0
+
+        config.update_section("vision", {
+            "camera_index": cam_idx,
+            "yolo_model": yolo_model,
+            "yolo_imgsz": yolo_imgsz,
+            "open_vocab_classes": vocab_list,
+            "inference_frame_skip": frame_skip,
+            "yolo_conf_threshold": yolo_conf,
+            "face_similarity_threshold": face_sim,
+        })
+
+        # Brain
+        config.update_section("brain", {
+            "model": self.brain_model_combo.currentData() or "auto",
+            "resource_profile": self.brain_profile_combo.currentData() or "auto",
+            "thinking_mode": self.brain_think_combo.currentData() or "auto",
+            "num_ctx": int(self.brain_ctx_combo.currentData() or 2048),
+            "memory_enabled": self.brain_memory_check.isChecked(),
+            "offline_mode": self.brain_offline_check.isChecked(),
+            "lazy_load_tts_when_muted": self.brain_lazy_tts_check.isChecked(),
+            "allow_vision_vlm": self.brain_vlm_check.isChecked(),
+        })
+
+        # General
+        auto_send = self.auto_send_check.isChecked()
+        min_tray = self.tray_check.isChecked()
+
+        config.update_section("general", {
+            "auto_send": auto_send,
+            "minimize_to_tray": min_tray
+        })
+
+        # Notify parent
+        self.settings_applied.emit(config.config)
+        self.accept()

@@ -1,5 +1,4 @@
 import math
-import numpy as np
 from PyQt6.QtWidgets import QWidget
 from PyQt6.QtCore import Qt, QTimer, pyqtSlot, QPointF
 from PyQt6.QtGui import QPainter, QColor, QPen, QRadialGradient, QBrush
@@ -34,7 +33,8 @@ class VisualizerOverlay(QWidget):
     def _tick(self):
         self.time += 0.04
         # Smooth interpolation
-        target_rms = min(1.0, self.rms * 15.0)
+        # RMS input is raw 16-bit PCM (range ~0-4000+), normalize to 0.0-1.0
+        target_rms = min(1.0, self.rms / 2500.0)
         self.smoothed_rms += (target_rms - self.smoothed_rms) * 0.25
         if self.state in ["RECORDING", "PROCESSING", "SPEAKING"]:
             self.update()

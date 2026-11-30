@@ -1,8 +1,8 @@
 from PyQt6.QtWidgets import (
-    QWidget, QHBoxLayout, QTextEdit, QPushButton, QFrame, QLabel, QToolTip
+    QWidget, QHBoxLayout, QTextEdit, QPushButton, QFrame, QLabel
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QSize, QEvent
-from PyQt6.QtGui import QKeyEvent, QCursor, QFont
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QKeyEvent, QCursor
 
 class AutoGrowTextEdit(QTextEdit):
     send_requested = pyqtSignal(str)

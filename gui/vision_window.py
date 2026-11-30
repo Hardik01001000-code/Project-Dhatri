@@ -1,6 +1,8 @@
-from PyQt6.QtWidgets import QMainWindow, QLabel, QVBoxLayout, QWidget, QHBoxLayout, QFrame
+from PyQt6.QtWidgets import (
+    QMainWindow, QLabel, QVBoxLayout, QWidget, QHBoxLayout, QFrame, QPushButton
+)
 from PyQt6.QtCore import Qt, pyqtSlot, pyqtSignal
-from PyQt6.QtGui import QImage, QPixmap
+from PyQt6.QtGui import QImage, QPixmap, QCursor
 
 from gui.threads.video_thread import VideoThread
 
@@ -47,10 +49,21 @@ class VisionWindow(QMainWindow):
         live_dot.setStyleSheet("color: #ef4444; font-size: 11px; font-weight: 800; letter-spacing: 1px;")
         header_layout.addWidget(live_dot)
         
-        title_label = QLabel("YOLOv11 Object Detection & dlib Face Recognition")
+        title_label = QLabel("YOLOE-26 Open-Vocab & ArcFace Recognition")
         title_label.setStyleSheet("color: #94a3b8; font-size: 12px; font-weight: 500;")
         header_layout.addWidget(title_label)
         header_layout.addStretch(1)
+
+        faces_btn = QPushButton("👤 Enroll / Manage Faces")
+        faces_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        faces_btn.setStyleSheet(
+            "QPushButton { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; "
+            "border: 1px solid rgba(16, 185, 129, 0.35); border-radius: 6px; "
+            "padding: 4px 10px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { background: rgba(16, 185, 129, 0.3); color: #ffffff; }"
+        )
+        faces_btn.clicked.connect(self._open_face_enrollment)
+        header_layout.addWidget(faces_btn)
         
         self.layout.addWidget(hud_header)
 
@@ -81,6 +94,12 @@ class VisionWindow(QMainWindow):
             Qt.TransformationMode.SmoothTransformation
         )
         self.video_label.setPixmap(scaled_pixmap)
+
+    def _open_face_enrollment(self):
+        from gui.components.face_enrollment_dialog import FaceEnrollmentDialog
+
+        dlg = FaceEnrollmentDialog(self)
+        dlg.exec()
 
     def closeEvent(self, event):
         if self.thread and self.thread.isRunning():
