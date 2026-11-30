@@ -1,4 +1,3 @@
-import os
 from tts_engine import TTSEngine
 
 def test_tts():

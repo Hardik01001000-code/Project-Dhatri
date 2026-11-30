@@ -1,6 +1,5 @@
 import os
 import sys
-from datetime import datetime
 from tts_engine import TTSEngine
 
 import threading

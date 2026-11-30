@@ -4,7 +4,6 @@ import torch
 import warnings
 import io
 import soundfile
-from pathlib import Path
 
 # Enforce strictly offline behavior for HuggingFace downloads
 os.environ["HF_HUB_OFFLINE"] = "1"

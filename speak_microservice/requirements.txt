@@ -1,0 +1,6 @@
+torch
+soundfile
+sounddevice
+imageio-ffmpeg
+MeloTTS @ git+https://github.com/myshell-ai/MeloTTS.git
+MyShell-OpenVoice @ git+https://github.com/myshell-ai/OpenVoice.git
