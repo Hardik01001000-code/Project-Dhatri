@@ -1,89 +1,100 @@
+"""Interactive CLI for the Dhatri Speak Microservice."""
+
+from __future__ import annotations
+
 import os
+import subprocess
 import sys
-from tts_engine import TTSEngine
 
-import threading
-import queue
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-def audio_player_thread(q):
-    """Background thread that continuously plays audio chunks from the queue."""
-    import sounddevice as sd
-    while True:
-        item = q.get()
-        if item is None:  # Poison pill to exit
-            q.task_done()
-            break
-        
-        sample_rate, chunk = item
+
+def _reexec_in_venv_if_needed() -> None:
+    """Re-launch under the repo virtualenv when invoked via system Python."""
+    venv_py = os.path.join(PROJECT_ROOT, "venv", "Scripts", "python.exe")
+    if (
+        os.path.exists(venv_py)
+        and os.path.normcase(os.path.abspath(sys.executable))
+        != os.path.normcase(os.path.abspath(venv_py))
+    ):
         try:
-            sd.play(chunk, sample_rate)
-            sd.wait()  # Block this thread until the chunk finishes
-        except Exception as e:
-            print(f"Playback error: {e}")
-        q.task_done()
+            import melo  # noqa: F401
+        except ImportError:
+            print("[Dhatri Speak] Relaunching CLI using virtual environment...")
+            sys.exit(subprocess.call([venv_py, os.path.abspath(__file__), *sys.argv[1:]]))
 
-def main():
+
+_reexec_in_venv_if_needed()
+
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from speak_microservice.audio_post import GaplessAudioPlayer  # noqa: E402
+from speak_microservice.text_normalizer import normalize_for_speech  # noqa: E402
+from speak_microservice.tts_engine import TTSEngine  # noqa: E402
+
+
+def main() -> None:
     print("==================================================")
     print("      Speak Microservice - Voice Generator        ")
     print("==================================================")
-    print("Initializing TTS Engine... (This may take a moment to load into VRAM)")
-    
-    default_voice_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "default_voice.wav")
-    if not os.path.exists(default_voice_path):
-        print(f"\nError: default_voice.wav not found at {default_voice_path}.")
-        print("Please run set_default_voice.py or ensure the default voice file exists.")
-        sys.exit(1)
+    print("Initializing TTS Engine... (Loading weights & warming cache)")
 
-    # Initialize the TTS Engine with pre-warmed speaker embedding
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    default_voice_path = os.path.join(base_dir, "default_voice.wav")
+    if not os.path.exists(default_voice_path):
+        fallback = os.path.join(base_dir, "test_reference.wav")
+        if os.path.exists(fallback):
+            default_voice_path = fallback
+        else:
+            print(f"\nError: default_voice.wav not found at {default_voice_path}.")
+            print("Please run set_default_voice.py or ensure the default voice file exists.")
+            sys.exit(1)
+
     engine = TTSEngine(preload_voice=default_voice_path)
-        
-    print("\nEngine ready! Using voice from 'default_voice.wav'.")
+    player = GaplessAudioPlayer(maxsize=8)
+    player.start()
+
+    print(f"\nEngine ready! Voice: '{os.path.basename(default_voice_path)}' | Mode: {engine.get_diagnostics()['clone_mode']}")
     print("Type your text and hit Enter to generate speech.")
     print("Type 'exit' or 'quit' to stop.")
-    
-    # Create a persistent audio playback queue and worker thread.
-    # Reused across all user inputs instead of spawning a new thread per utterance.
-    audio_queue = queue.Queue(maxsize=4)
-    player = threading.Thread(target=audio_player_thread, args=(audio_queue,), daemon=True)
-    player.start()
-    
-    while True:
-        try:
-            print("\n" + "-"*50)
-            text_input = input("Enter text: ").strip()
-            
-            if not text_input:
-                continue
-                
-            if text_input.lower() in ['exit', 'quit']:
-                print("Exiting...")
-                break
-                
-            print("Generating audio stream in-memory...")
-            
+
+    try:
+        while True:
             try:
-                # Consume the generator sentence by sentence.
-                # Chunks are pushed to the persistent audio queue, so the next
-                # sentence is generated while the current one is still playing.
-                for sample_rate, audio_chunk in engine.generate_stream(text_input, default_voice_path):
-                    audio_queue.put((sample_rate, audio_chunk))
-                    
-                # Wait for all queued chunks to finish playing before asking for next input
-                audio_queue.join()
-            except ImportError:
-                print("Could not stream audio directly. Please install sounddevice.")
-            except Exception as e:
-                print(f"Audio playback error: {e}")
-                
-        except KeyboardInterrupt:
-            print("\nExiting...")
-            break
-        except Exception as e:
-            print(f"\nAn error occurred during generation: {e}")
-    
-    # Shut down the player thread cleanly
-    audio_queue.put(None)
-    player.join(timeout=5)
+                print("\n" + "-" * 50)
+                text_input = input("Enter text: ").strip()
+                if not text_input:
+                    continue
+                if text_input.lower() in ("exit", "quit"):
+                    print("Exiting...")
+                    break
+
+                cleaned = normalize_for_speech(text_input)
+                if not cleaned:
+                    print("(Nothing speakable after text normalization)")
+                    continue
+
+                gen_id = player.generation
+                for sample_rate, audio_chunk in engine.generate_stream(
+                    cleaned, default_voice_path, normalize=False
+                ):
+                    player.enqueue(sample_rate, audio_chunk, gen_id)
+                player.wait_until_idle()
+                diag = engine.get_diagnostics()
+                print(
+                    f"[Speak] {diag['active_mode']} @ {diag['active_sample_rate']} Hz | "
+                    f"last chunk {diag['last_latency_ms']:.1f} ms (RTF {diag['last_rtf']})"
+                )
+            except KeyboardInterrupt:
+                player.interrupt()
+                print("\nExiting...")
+                break
+            except Exception as exc:
+                print(f"\nAn error occurred during generation: {exc}")
+    finally:
+        player.stop()
+
 
 if __name__ == "__main__":
     main()

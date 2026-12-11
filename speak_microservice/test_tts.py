@@ -1,22 +1,54 @@
-from tts_engine import TTSEngine
+"""End-to-end verification and latency benchmark for the Speak Microservice."""
 
-def test_tts():
+from __future__ import annotations
+
+import os
+import sys
+import time
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from speak_microservice.tts_engine import TTSEngine  # noqa: E402
+
+
+def test_tts() -> None:
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    ref_audio_path = os.path.join(base_dir, "test_reference.wav")
+    out_dir = os.path.join(base_dir, "output")
+    os.makedirs(out_dir, exist_ok=True)
+    output_path = os.path.join(out_dir, "test_output.wav")
+
     print("Initializing TTS Engine...")
-    engine = TTSEngine()
-    
-    # 1. Generate a dummy reference audio using MeloTTS directly to use as target speaker
-    # (Since we don't have a real reference audio, we just use MeloTTS base voice for testing the pipeline)
-    print("Generating reference audio...")
-    ref_audio_path = "test_reference.wav"
-    long_ref_text = "This is a reference voice for testing the voice cloning. We need to make sure this sentence is long enough for the OpenVoice engine to extract speaker characteristics successfully. It requires a few seconds of audio data to build a good speaker embedding vector. Hopefully this paragraph is long enough."
-    engine.melo_tts.tts_to_file(long_ref_text, engine.default_spkr, ref_audio_path)
-    
-    # 2. Run the generation pipeline
-    output_path = "test_output.wav"
-    text_to_generate = "Hello! This is a test of the text to speech microservice. We are verifying the voice cloning capability."
-    print("Generating final speech...")
-    engine.generate(text_to_generate, ref_audio_path, output_path)
+    t0 = time.perf_counter()
+    engine = TTSEngine(preload_voice=ref_audio_path if os.path.exists(ref_audio_path) else None)
+    print(f"Engine initialized in {time.perf_counter() - t0:.2f}s")
+
+    if not os.path.exists(ref_audio_path):
+        print("Generating reference audio...")
+        long_ref_text = (
+            "This is a reference voice for testing voice cloning. "
+            "We need enough clear speech for OpenVoice to extract speaker characteristics cleanly."
+        )
+        engine.melo_tts.tts_to_file(long_ref_text, engine.default_spkr, ref_audio_path, quiet=True)
+
+    sample_text = (
+        "Hey Hardik, I'm Dhatri! Don't worry — the API v2.5 and GPU tests are running at 100%."
+    )
+    print("Generating speech stream...")
+    ts = time.perf_counter()
+    sr, audio = engine.generate(sample_text, ref_audio_path, output_path=None)
+    elapsed_ms = (time.perf_counter() - ts) * 1000.0
+    dur = len(audio) / float(sr)
+    print(
+        f"Synthesized {dur:.2f}s @ {sr} Hz in {elapsed_ms:.1f}ms "
+        f"(RTF={elapsed_ms / 1000.0 / max(1e-3, dur):.3f}, mode={engine.get_diagnostics()['active_mode']})"
+    )
+
+    engine.generate(sample_text, ref_audio_path, output_path=output_path)
     print(f"Success! Output saved to {output_path}")
+
 
 if __name__ == "__main__":
     test_tts()

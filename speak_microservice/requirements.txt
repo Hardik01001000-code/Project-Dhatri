@@ -1,6 +1,12 @@
 torch
+torchaudio
+scipy
+numpy
 soundfile
 sounddevice
 imageio-ffmpeg
+inflect
+transformers
+g2p-en
 MeloTTS @ git+https://github.com/myshell-ai/MeloTTS.git
 MyShell-OpenVoice @ git+https://github.com/myshell-ai/OpenVoice.git
