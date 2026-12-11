@@ -1,107 +1,133 @@
-# 🧠 Brain Microservice
+# 🧠 Project Dhatri — Split-Brain Microservice
 
-The **Brain Microservice** is the central reasoning, memory, and tool-orchestration engine for Project Dhatri. It routes user input (text or transcribed speech), selects a hardware-safe local LLM profile via Ollama, streams responses sentence-by-sentence to the Speak microservice, and renders progressive output in the PyQt6 GUI.
-
----
-
-## ✨ Features
-
-| Feature | Description |
-|---------|-------------|
-| **Hardware-Adaptive Local LLM** | Dynamically selects `qwen3:1.7b`, `qwen2.5:3b`, or `qwen3:4b` via Ollama based on live VRAM & RAM headroom |
-| **KV-Cache Stable Prompting** | Separates static persona/learnings from volatile per-turn time, vision, and memory blocks to preserve Ollama's KV-cache prefix |
-| **3-Tier Memory** | Thread-safe sliding window (Tier 1) + async ChromaDB episodic recall (Tier 2) + persistent `profile.json` & `learnings.json` (Tier 3) |
-| **Code-Safe Sentence Streaming** | Stateful `<think>` stripping + code-block-aware chunking so TTS speaks a concise notice instead of raw syntax |
-| **Cooperative Cancellation** | Aborts active Ollama streams immediately on `Escape`, `Clear`, or wake-word barge-in |
-| **Multi-Round Tools & Grounding** | Signature-validated tool execution: `search_wikipedia` (cached + offline toggle), `get_datetime_info`, `remember_user_fact`, `record_behavioral_rule`, `get_system_status` |
-| **Vision Bridge (L1 + L2)** | Injects real-time YOLO/ArcFace context (plus explicit camera-OFF guidance) and supports optional on-demand Moondream snapshot VLM swapping |
+The **Brain Microservice** implements a privacy-first **Split-Brain** cognitive architecture designed for a 4 GB VRAM Windows GPU (RTX 3050) running alongside `vision_microservice`, `listen_microservice`, and `speak_microservice`.
 
 ---
 
-## 🏗️ Architecture
+## 🏗️ Split-Brain Architecture
 
-```
-brain/
-├── __init__.py              # Package exports (process_prompt, process_prompt_stream, etc.)
-├── __main__.py              # CLI entrypoint (`python -m brain`)
-├── core.py                  # DhatriEngine — routing, orchestration, memory, streaming
-├── resource_manager.py      # Live VRAM/RAM/CPU governor for 4 GB GPU + sibling coexistence
-├── ollama_client.py         # Thread-safe streaming HTTP client with TTL health & cancellation
-├── memory.py                # 3-tier memory (RAM sliding window + async ChromaDB)
-├── persona.py               # Static system prompt, turn context builder, profile & learnings
-├── vision_bridge.py         # Level-1 metadata + camera-OFF notice + Level-2 VLM swap
-├── sentence_streamer.py     # ThinkTagFilter + code-safe SentenceStreamer
-├── benchmark_resources.py   # Local hardware & TTFT/VRAM benchmark script
-├── main.py                  # Standalone Brain + Speak interactive CLI
-├── tools/
-│   ├── __init__.py          # Signature-validated tool registry
-│   ├── wikipedia_tool.py    # Pooled, cached Wikipedia REST API with offline mode guard
-│   ├── datetime_tool.py     # Date & duration calculations
-│   ├── memory_tool.py       # Explicit user-fact & behavioral-rule persistence
-│   └── system_tool.py       # Local CPU/RAM/VRAM/Vision diagnostics tool
-├── tests/                   # Offline unit & integration test suite (`unittest`)
-└── README.md                # This file
+| Brain | Engine / SDK | Models | Role |
+|---|---|---|---|
+| **Local Clerk (100% Offline)** | Ollama REST (`127.0.0.1:11434`) | `qwen3.5:2b` (`temperature=0`, multimodal + Pydantic Structured Outputs) + `nomic-embed-text` | Intent routing, reminders/events/facts/TTL-memories extraction, conflict detection, SQLite retrieval, `Dhatri_Inbox/` ingestion, and Vision grounding |
+| **Cloud Thinker (Air-Gapped)** | Official `google-genai` SDK | Primary: `gemini-4-hydrogen`<br>Fallback (429/Quota): `gemini-3.5-flash-lite` | Strictly stateless, memory-free general Q&A only |
 
-# Auto-generated at runtime (git-ignored):
-# ├── profile.json           # Persistent user profile (name, interests, preferences)
-# ├── learnings.json         # Behavioral rules learned from feedback (capped)
-# └── data/chroma/           # Persistent ChromaDB vector store
+### Hard Privacy Guarantees
+- **Strict Air-Gap:** Data from `brain/dhatri.db`, reminders, local notes, `listen` personal outputs, `vision` frames/detections, and `Dhatri_Inbox/` is **never** sent to Gemini.
+- **Fail-Closed Privacy Firewall:** Every cloud-bound prompt (including `/ask`) passes through a deterministic local Python guard checking personal/temporal triggers (`remind`, `my schedule`, `tomorrow`, etc.), personal sources, and entities stored in the `facts` table. Matched prompts are blocked with a confirmation asking to `"keep local"` or `"send to Gemini"`.
+- **Zero-Hallucination SQLite Rule:** All memory retrieval queries enforce `WHERE expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP`, and a daily janitor permanently deletes expired `ephemeral` rows.
+
+---
+
+## 🚀 Setup Instructions
+
+### 1. Install Python Dependencies
+```powershell
+.\venv\Scripts\python.exe -m pip install -r brain/requirements.txt
 ```
 
----
+### 2. Pull Required Ollama Models Once (Local Clerk)
+Install [Ollama](https://ollama.com) for Windows and pull both local models **once**:
+```powershell
+ollama pull qwen3.5:2b
+ollama pull nomic-embed-text
+```
+> **No manual Ollama launch needed afterward:** When `DHATRI_AUTO_START_OLLAMA=1` (default), Dhatri silently starts `ollama serve` in the background on launch (`CREATE_NO_WINDOW`) if port `11434` is down and stops its managed server cleanly when Dhatri closes.
 
-## 🚀 Prerequisites & Hardware Tuning
+### 3. Configure Gemini Free Tier (`.env`)
+Copy `.env.example` to `.env` at the repository root and set your key:
+```ini
+GEMINI_API_KEY=your_gemini_api_key_here
+```
+> `.env`, `*.db`, `credentials.json`, `token.json`, and `Dhatri_Inbox/` are excluded in `.gitignore`.
 
-1. Install **Ollama** from `https://ollama.com` and pull a recommended model for 4 GB VRAM laptops:
-   ```bash
-   ollama pull qwen3:1.7b   # Fits comfortably alongside Vision + Speak (~1.4 GB VRAM)
-   ollama pull qwen2.5:3b   # Balanced 3B option (~1.9-2.2 GB VRAM with q8_0 KV cache)
-   # Optional for Vision OFF / Quality mode:
-   ollama pull qwen3:4b
+### 4. Optional: Google Cloud Personal-Mode OAuth Setup (Calendar & Tasks)
+The Brain microservice runs cleanly without `credentials.json`. To enable optional Google Calendar & Tasks sync:
+1. Open the [Google Cloud Console](https://console.cloud.google.com/) and create or select a personal project.
+2. Go to **APIs & Services → Library** and enable:
+   - **Google Calendar API**
+   - **Google Tasks API**
+3. Go to **APIs & Services → OAuth consent screen**:
+   - Choose **External** (Personal / Testing mode — no app verification required for personal use).
+   - Fill in App name (`Project Dhatri`) and support email.
+   - Under **Test users**, add your own Google email address.
+   - Add scopes `.../auth/calendar.events` and `.../auth/tasks`.
+4. Go to **APIs & Services → Credentials → Create Credentials → OAuth client ID**:
+   - Application type: **Desktop app**.
+   - Download the JSON file and save it as `credentials.json` at the repo root (`Dhatri/credentials.json`) or `Dhatri/brain/credentials.json`.
+5. Run the one-time authorization command so your browser opens and saves `token.json` locally:
+   ```powershell
+   .\venv\Scripts\python.exe -m brain --google-auth
    ```
-2. Recommended Ollama environment variables on 4 GB VRAM Windows hosts:
-   - `OLLAMA_FLASH_ATTENTION=1`
-   - `OLLAMA_KV_CACHE_TYPE=q8_0`
+6. To keep a reminder strictly local even when OAuth is configured, include `#local` in your command (e.g., `/remind Take meds at 9pm #local`).
 
 ---
 
-## ⚙️ Configuration (`config.json`)
+## ⚡ Manual Prefix Overrides (0 ms Routing)
 
-`config_manager.py` auto-generates `config.json` (git-ignored) at the repository root on first launch. Brain settings live under `"brain"` and can be edited live via **Settings (`Ctrl + ,`) → 🧠 Brain**:
+| Prefix | Behavior |
+|---|---|
+| `/remind <text>` | Forces local reminder extraction, checks schedule overlaps (saves both & warns on conflict), and syncs to Google Calendar (timed) or Google Tasks (untimed) unless `#local` is present |
+| `/save <text>` | Forces local `fact` / `ephemeral` memory write into `brain/dhatri.db` |
+| `/local <text>` | Forces 100% offline Local Clerk memory search + Q&A (never touches Gemini) |
+| `/ask <text>` | Skips Local Clerk router (0 ms), runs deterministic Privacy Firewall, then queries Gemini statelessly if safe |
 
-```json
-{
-    "brain": {
-        "model": "auto",
-        "preferred_model": "qwen2.5:3b",
-        "fallback_model": "qwen3:1.7b",
-        "ollama_url": "http://127.0.0.1:11434",
-        "resource_profile": "auto",
-        "num_ctx": 2048,
-        "keep_alive": "2m",
-        "thinking_mode": "auto",
-        "max_conversation_turns": 10,
-        "memory_enabled": true,
-        "memory_top_k": 3,
-        "offline_mode": false,
-        "allow_vision_vlm": false,
-        "vision_vlm_model": "moondream",
-        "lazy_load_tts_when_muted": true
-    }
-}
+---
+
+## 📂 `Dhatri_Inbox/` Ingestion & Background Scheduler
+
+- **Folder Watcher (`watchdog`):** Drop `.txt`, `.md`, `.pdf` (parsed via `pymupdf`), or `.png`/`.jpg` screenshots (analyzed offline via `qwen3.5:2b`) into `Dhatri_Inbox/`. Extracted memories are stored in `brain/dhatri.db` and processed files move to `Dhatri_Inbox/processed/`.
+- **Background Scheduler:** Polls pending reminders every 60 seconds, displays Windows desktop notifications via `winotify`, speaks announcements via `speak` when enabled, and runs a daily janitor to purge expired `ephemeral` rows.
+
+---
+
+## ▶️ Running & Testing
+
+```powershell
+# Launch full Project Dhatri GUI (Brain + Listen + Speak + Vision)
+.\venv\Scripts\python.exe main.py
+
+# Run standalone Brain + Speak CLI
+.\venv\Scripts\python.exe -m brain
+
+# Run standalone Brain FastAPI microservice (http://127.0.0.1:8001)
+.\venv\Scripts\python.exe -m brain --serve
+
+# Run automated pytest verification suite
+.\venv\Scripts\python.exe -m pytest brain/tests -v
 ```
 
+### FastAPI Endpoints (`--serve`, default `:8001`)
+- `GET /health` — Live Split-Brain, SQLite, Ollama, Gemini & Google Sync diagnostics
+- `POST /process` — Unified text/sensor endpoint (`{"text", "source", "image_b64", "visual_context"}`)
+- `POST /listen` — Endpoint for `listen_microservice` transcripts
+- `POST /vision` — Endpoint for `vision_microservice` image/scene payloads
+- `POST /confirm` — Resolve pending Privacy Firewall confirmation (`keep local` / `send to gemini`)
+- `GET /reminders` / `GET /facts` / `POST /inbox/scan` — Inspect local DB state or trigger inbox scan
+
 ---
 
-## 🧪 Testing & Diagnostics
+## 📁 Module Layout
 
-```bash
-# Run Brain unit & integration tests (offline, deterministic)
-python -m unittest discover -s brain/tests -v
-
-# Check live hardware snapshot, Ollama residency, and latency
-python brain/benchmark_resources.py
-
-# Interactive CLI (Brain + Speak)
-python -m brain
+```text
+brain/
+├── __init__.py          # Public exports (DhatriEngine, BrainResponse, process_prompt*)
+├── __main__.py          # `python -m brain` entrypoint
+├── config.py            # .env loader & BrainConfig defaults
+├── db.py                # SQLite (brain/dhatri.db) with FTS5 + sqlite-vec
+├── local_clerk.py       # Offline Ollama client (qwen3.5:2b + nomic-embed-text)
+├── cloud_thinker.py     # Stateless google-genai client (4-hydrogen -> 3.5-flash-lite)
+├── router.py            # 0ms prefixes, Fail-Closed Privacy Firewall, speak formatter
+├── ingestion.py         # Dhatri_Inbox watchdog (.txt, .md, .pdf, .png/.jpg)
+├── google_sync.py       # Isolated Google Calendar & Tasks OAuth sync
+├── scheduler.py         # 60s reminder poller (winotify + speak) & daily janitor
+├── core.py              # DhatriEngine orchestrator matching GUI & microservice contracts
+├── main.py              # FastAPI server (:8001) + Brain/Speak CLI
+├── ollama_client.py     # Compatibility facade for SettingsDialog
+├── memory.py            # Compatibility facade for SettingsDialog & DiagnosticsView
+├── persona.py           # Compatibility shim for GUI HUD
+├── sentence_streamer.py # Sentence splitter for SpeakThread pipelining
+├── vision_bridge.py     # Local Vision context & snapshot bridge
+├── requirements.txt     # Brain dependencies
+├── tests/               # Offline pytest suite
+└── README.md            # This file
 ```

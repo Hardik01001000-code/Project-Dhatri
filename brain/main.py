@@ -1,26 +1,145 @@
-"""Standalone Brain + Speak CLI for testing and development.
-
-Run: python -m brain
-  or: python brain/main.py
-"""
+"""Brain microservice service entrypoint (FastAPI HTTP + Standalone Brain/Speak CLI)."""
 
 from __future__ import annotations
 
+import argparse
+import dataclasses
 import os
 import queue
 import sys
 import threading
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from brain.config import load_config  # noqa: E402
 from brain.core import DhatriEngine  # noqa: E402
-from brain.sentence_streamer import stream_sentences  # noqa: E402
+from brain.google_sync import GoogleSyncClient  # noqa: E402
+from brain.router import BrainResponse  # noqa: E402
 
 
-def audio_player_thread(q: queue.Queue) -> None:
-    """Background worker thread that plays synthesized audio chunks sequentially."""
+class ProcessRequest(BaseModel):
+    """Unified payload accepted from GUI, listen, vision, or HTTP clients."""
+
+    text: str = ""
+    source: str = "text"
+    image_b64: str | None = None
+    visual_context: dict[str, Any] | str | None = None
+
+
+class ListenInputRequest(BaseModel):
+    """Transcribed text payload emitted by `listen_microservice`."""
+
+    text: str
+
+
+class VisionInputRequest(BaseModel):
+    """Image payload and/or extracted scene metadata from `vision_microservice`."""
+
+    text: str = "What do you see?"
+    image_b64: str | None = None
+    visual_context: dict[str, Any] | str | None = None
+
+
+class ConfirmRequest(BaseModel):
+    """Explicit user reply resolving a PrivacyFirewall confirmation prompt."""
+
+    decision: str
+
+
+def _response_to_dict(resp: BrainResponse) -> dict[str, Any]:
+    return dataclasses.asdict(resp)
+
+
+def create_app(engine: DhatriEngine | None = None) -> FastAPI:
+    """Create the Brain FastAPI application matching Dhatri's microservice pattern."""
+    state: dict[str, DhatriEngine | None] = {"engine": engine}
+    owns_engine = engine is None
+
+    def _get_engine() -> DhatriEngine:
+        if state["engine"] is None:
+            state["engine"] = DhatriEngine()
+        return state["engine"]
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        _get_engine()
+        try:
+            yield
+        finally:
+            if owns_engine and state["engine"] is not None:
+                state["engine"].shutdown()
+                state["engine"] = None
+
+    app = FastAPI(title="Project Dhatri Brain Microservice", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return _get_engine().get_diagnostics()
+
+    @app.post("/process")
+    def process(req: ProcessRequest) -> dict[str, Any]:
+        res = _get_engine().process_input(
+            req.text,
+            source=req.source,
+            image_b64=req.image_b64,
+            visual_context=req.visual_context,
+        )
+        return _response_to_dict(res)
+
+    @app.post("/listen")
+    def listen_input(req: ListenInputRequest) -> dict[str, Any]:
+        res = _get_engine().process_input(req.text, source="listen")
+        return _response_to_dict(res)
+
+    @app.post("/vision")
+    def vision_input(req: VisionInputRequest) -> dict[str, Any]:
+        res = _get_engine().process_input(
+            req.text,
+            source="vision",
+            image_b64=req.image_b64,
+            visual_context=req.visual_context,
+        )
+        return _response_to_dict(res)
+
+    @app.post("/confirm")
+    def confirm(req: ConfirmRequest) -> dict[str, Any]:
+        res = _get_engine().process_input(req.decision, source="text")
+        return _response_to_dict(res)
+
+    @app.get("/reminders")
+    def list_reminders(status: str | None = None) -> dict[str, Any]:
+        return {"reminders": _get_engine().db.list_reminders(status=status)}
+
+    @app.get("/facts")
+    def list_facts() -> dict[str, Any]:
+        return {"facts": _get_engine().db.list_facts()}
+
+    @app.post("/inbox/scan")
+    def scan_inbox() -> dict[str, Any]:
+        processed = _get_engine().ingestion.scan_existing()
+        return {"processed": processed}
+
+    return app
+
+
+app = create_app()
+
+
+def _audio_player_thread(q: queue.Queue) -> None:
     try:
         import sounddevice as sd
     except ImportError:
@@ -41,8 +160,12 @@ def audio_player_thread(q: queue.Queue) -> None:
         q.task_done()
 
 
-def _init_tts_engine(project_root: str):
-    speak_dir = os.path.join(project_root, "speak_microservice")
+def _run_cli() -> None:
+    print("=" * 60)
+    print("     Project Dhatri - Split-Brain + Speak CLI")
+    print("=" * 60)
+
+    speak_dir = os.path.join(PROJECT_ROOT, "speak_microservice")
     if speak_dir not in sys.path:
         sys.path.insert(0, speak_dir)
 
@@ -50,104 +173,90 @@ def _init_tts_engine(project_root: str):
     if not os.path.exists(default_voice_path):
         fallback_voice = os.path.join(speak_dir, "test_reference.wav")
         if os.path.exists(fallback_voice):
-            import shutil
+            default_voice_path = fallback_voice
 
-            shutil.copyfile(fallback_voice, default_voice_path)
-
+    tts_engine = None
     try:
         from speak_microservice.tts_engine import TTSEngine
 
         tts_engine = TTSEngine(preload_voice=default_voice_path)
-        print("[Speak Microservice] TTS Engine ready with cloned voice.")
-        return tts_engine, default_voice_path
+        print("[Speak Microservice] TTS Engine ready.")
     except Exception as exc:
-        print(f"[Speak Microservice] Warning: TTS Engine could not be started ({exc}).")
-        return None, default_voice_path
+        print(f"[Speak Microservice] Warning: TTS unavailable ({exc}).")
 
-
-def _print_diag(engine: DhatriEngine) -> None:
-    diag = engine.get_diagnostics()
-    mem = diag.get("memory_stats", {})
-    print(f"  Model: {diag['model']} (configured={diag['configured_model']}, profile={diag['resource_profile']})")
-    print(f"  Ollama: {'Connected' if diag['ollama_available'] else 'NOT AVAILABLE'}")
-    print(
-        f"  VRAM: free={diag.get('vram_free_mb')}MB/{diag.get('vram_total_mb')}MB | "
-        f"Ollama VRAM={diag.get('ollama_vram_mb')}MB | RAM offload={diag.get('ollama_ram_mb')}MB"
-    )
-    print(
-        f"  Memory: window={diag.get('active_session_turns', 0)} msgs | "
-        f"episodic={mem.get('episodic_memory_count', 0)} | learnings={diag.get('learnings_count', 0)}"
-    )
-
-
-def main() -> None:
-    print("=" * 60)
-    print("       Project Dhatri — Brain + Speak Microservices")
-    print("=" * 60)
-    print("Initializing Brain Engine...")
-
-    engine = DhatriEngine()
-    _print_diag(engine)
-
-    tts_engine, default_voice_path = _init_tts_engine(PROJECT_ROOT)
-    audio_queue: queue.Queue = queue.Queue(maxsize=4)
-    player = threading.Thread(target=audio_player_thread, args=(audio_queue,), daemon=True)
+    audio_queue: queue.Queue = queue.Queue(maxsize=8)
+    player = threading.Thread(target=_audio_player_thread, args=(audio_queue,), daemon=True)
     player.start()
 
-    print("\n[Brain] Ready!")
-    print("Commands: 'exit'/'quit', 'clear' (session), 'forget' (episodic), 'diag' (telemetry).\n")
-
-    while True:
+    def _speak_text(text: str) -> None:
+        if not tts_engine or not text:
+            return
         try:
-            user_input = input("You > ").strip()
-            if not user_input:
-                continue
-
-            cmd = user_input.lower()
-            if cmd in ("exit", "quit"):
-                print("Exiting...")
-                break
-            if cmd == "clear":
-                engine.clear_conversation()
-                print("[Brain] Conversation session cleared (long-term memory preserved).")
-                continue
-            if cmd == "forget":
-                removed = engine.memory.clear_episodic_memory()
-                print(f"[Brain] Cleared {removed} episodic memories.")
-                continue
-            if cmd == "diag":
-                _print_diag(engine)
-                continue
-
-            print("Dhatri > ", end="", flush=True)
-            full_response = ""
-            for sentence in stream_sentences(engine.process_prompt_stream(user_input)):
-                prefix = "" if not full_response else " "
-                print(f"{prefix}{sentence}", end="", flush=True)
-                full_response += sentence + " "
-
-                if tts_engine and sentence.strip():
-                    try:
-                        for sample_rate, audio_chunk in tts_engine.generate_stream(
-                            sentence, default_voice_path
-                        ):
-                            audio_queue.put((sample_rate, audio_chunk))
-                    except Exception as exc:
-                        print(f"\n[Speak Microservice] TTS error: {exc}")
-
-            print()
-            if tts_engine:
-                audio_queue.join()
-
-        except KeyboardInterrupt:
-            print("\nExiting...")
-            break
+            for sample_rate, audio_chunk in tts_engine.generate_stream(
+                text, default_voice_path
+            ):
+                audio_queue.put((sample_rate, audio_chunk))
+            audio_queue.join()
         except Exception as exc:
-            print(f"Error: {exc}")
+            print(f"[Speak Microservice] Playback error: {exc}")
 
-    engine.shutdown()
-    audio_queue.put(None)
-    player.join(timeout=3)
+    brain_engine = DhatriEngine(speak_callback=_speak_text)
+    print("\n[Brain Microservice] Ready! Prefixes: /remind, /save, /local, /ask | 'exit' to quit.\n")
+
+    try:
+        while True:
+            try:
+                user_input = input("You > ").strip()
+                if not user_input:
+                    continue
+                if user_input.lower() in ("exit", "quit"):
+                    print("Exiting...")
+                    break
+                res = brain_engine.process_input(user_input, source="text")
+                print(f"Brain [{res.route}] > {res.spoken_text}")
+                _speak_text(res.spoken_text)
+            except KeyboardInterrupt:
+                print("\nExiting...")
+                break
+            except Exception as exc:
+                print(f"Error: {exc}")
+    finally:
+        brain_engine.shutdown()
+        audio_queue.put(None)
+        player.join(timeout=3)
+
+
+def main(argv: list[str] | None = None) -> None:
+    cfg = load_config()
+    parser = argparse.ArgumentParser(description="Project Dhatri Brain Microservice")
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="Run the Brain FastAPI microservice instead of interactive CLI.",
+    )
+    parser.add_argument(
+        "--google-auth",
+        action="store_true",
+        help="Run one-time Google Calendar/Tasks OAuth flow and save token.json.",
+    )
+    parser.add_argument("--host", default=cfg.service_host)
+    parser.add_argument("--port", type=int, default=cfg.service_port)
+    args = parser.parse_args(argv)
+
+    if args.google_auth:
+        sync = GoogleSyncClient(cfg, allow_interactive_auth=True)
+        if sync.authorize_interactive():
+            print(f"[Google Sync] Authorized successfully. Token saved to: {cfg.token_path}")
+        else:
+            print(f"[Google Sync] Authorization failed: {sync.last_error or 'unknown error'}")
+        return
+
+    if args.serve:
+        import uvicorn
+
+        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    else:
+        _run_cli()
 
 
 if __name__ == "__main__":

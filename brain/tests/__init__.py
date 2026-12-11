@@ -1,1 +1,1 @@
-"""Automated test suite for the Dhatri Brain microservice."""
+"""Pytest suite for Project Dhatri's Split-Brain microservice."""

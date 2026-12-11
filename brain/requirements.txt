@@ -1,0 +1,14 @@
+google-genai
+sqlite-vec
+watchdog
+pymupdf
+winotify
+google-api-python-client
+google-auth-oauthlib
+google-auth-httplib2
+python-dotenv
+pydantic
+httpx
+fastapi
+uvicorn
+pytest
