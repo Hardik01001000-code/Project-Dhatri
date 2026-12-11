@@ -21,106 +21,111 @@ class SettingsDialog(QDialog):
         
         self.setStyleSheet("""
             QDialog {
-                background-color: #0c0f17;
-                border: 1px solid rgba(255, 255, 255, 0.12);
-                border-radius: 14px;
+                background-color: #07090d;
+                border: 1px solid rgba(56, 189, 248, 0.25);
+                border-radius: 2px;
             }
             QLabel {
-                color: #e2e8f0;
-                font-family: 'Segoe UI', 'Inter', sans-serif;
+                color: #f0f6fc;
+                font-family: 'Inter', 'Segoe UI', sans-serif;
                 font-size: 13px;
             }
             QTabWidget::pane {
                 border: 1px solid rgba(255, 255, 255, 0.08);
-                background-color: #111625;
-                border-radius: 10px;
+                background-color: #0e121a;
+                border-radius: 2px;
                 padding: 12px;
             }
             QTabBar::tab {
-                background: rgba(255, 255, 255, 0.04);
-                color: #94a3b8;
-                padding: 8px 16px;
-                border-top-left-radius: 8px;
-                border-top-right-radius: 8px;
+                background: rgba(14, 18, 26, 0.7);
+                color: #8896ab;
+                padding: 8px 14px;
+                border-top-left-radius: 2px;
+                border-top-right-radius: 2px;
                 margin-right: 4px;
+                font-family: 'JetBrains Mono', 'Consolas', monospace;
                 font-weight: 600;
-                font-size: 12px;
+                font-size: 11px;
+                letter-spacing: 0.8px;
             }
             QTabBar::tab:selected {
-                background: #111625;
+                background: #0e121a;
                 color: #38bdf8;
-                border: 1px solid rgba(56, 189, 248, 0.3);
-                border-bottom: none;
+                border: 1px solid rgba(56, 189, 248, 0.45);
+                border-bottom: 2px solid #38bdf8;
             }
             QComboBox, QSpinBox {
-                background-color: #1a2236;
-                color: #ffffff;
-                border: 1px solid rgba(255, 255, 255, 0.15);
-                border-radius: 6px;
+                background-color: #07090d;
+                color: #f0f6fc;
+                border: 1px solid rgba(255, 255, 255, 0.14);
+                border-radius: 2px;
                 padding: 6px 10px;
                 font-size: 12px;
             }
             QComboBox QAbstractItemView {
-                background-color: #1a2236;
-                color: #ffffff;
-                selection-background-color: #4f46e5;
-                border: 1px solid rgba(255, 255, 255, 0.2);
+                background-color: #0e121a;
+                color: #f0f6fc;
+                selection-background-color: rgba(56, 189, 248, 0.25);
+                border: 1px solid rgba(56, 189, 248, 0.35);
             }
             QLineEdit {
-                background-color: #1a2236;
-                color: #ffffff;
-                border: 1px solid rgba(255, 255, 255, 0.15);
-                border-radius: 6px;
+                background-color: #07090d;
+                color: #f0f6fc;
+                border: 1px solid rgba(255, 255, 255, 0.14);
+                border-radius: 2px;
                 padding: 6px 10px;
                 font-size: 12px;
             }
             QLineEdit:disabled {
-                color: #64748b;
-                background-color: #0f1420;
+                color: #8896ab;
+                background-color: #0a0d14;
             }
             QSlider::groove:horizontal {
-                height: 6px;
-                background: #1e293b;
-                border-radius: 3px;
+                height: 5px;
+                background: #131924;
+                border-radius: 2px;
             }
             QSlider::sub-page:horizontal {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366f1, stop:1 #38bdf8);
-                border-radius: 3px;
+                background: #38bdf8;
+                border-radius: 2px;
             }
             QSlider::handle:horizontal {
-                background: #ffffff;
+                background: #f0f6fc;
                 border: 1px solid #38bdf8;
-                width: 16px;
+                width: 14px;
                 margin-top: -5px;
                 margin-bottom: -5px;
-                border-radius: 8px;
+                border-radius: 2px;
             }
             QCheckBox {
-                color: #e2e8f0;
+                color: #f0f6fc;
                 font-size: 13px;
                 spacing: 8px;
             }
             QCheckBox::indicator {
-                width: 18px;
-                height: 18px;
-                border-radius: 4px;
+                width: 16px;
+                height: 16px;
+                border-radius: 2px;
                 border: 1px solid rgba(255, 255, 255, 0.2);
-                background-color: #1a2236;
+                background-color: #07090d;
             }
             QCheckBox::indicator:checked {
-                background-color: #4f46e5;
-                border-color: #818cf8;
+                background-color: #38bdf8;
+                border-color: #7dd3fc;
             }
         """)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(16)
+        layout.setSpacing(14)
 
         # Header Title
         title_box = QHBoxLayout()
-        title_lbl = QLabel("⚙️ Settings & Device Configuration")
-        title_lbl.setStyleSheet("font-size: 16px; font-weight: 800; color: #ffffff;")
+        title_lbl = QLabel("DHATRI // SYSTEM CONFIGURATION")
+        title_lbl.setStyleSheet(
+            "font-family: 'Space Grotesk', 'Bahnschrift', 'Segoe UI', sans-serif; "
+            "font-size: 15px; font-weight: 700; letter-spacing: 2px; color: #38bdf8;"
+        )
         title_box.addWidget(title_lbl)
         title_box.addStretch(1)
         layout.addLayout(title_box)
@@ -131,42 +136,44 @@ class SettingsDialog(QDialog):
 
         # 1. Audio Tab
         self.audio_tab = self._create_audio_tab()
-        self.tabs.addTab(self.audio_tab, "🎙️ Audio")
+        self.tabs.addTab(self.audio_tab, "AUDIO")
 
         # 2. Voice Tab
         self.voice_tab = self._create_voice_tab()
-        self.tabs.addTab(self.voice_tab, "🔊 Voice")
+        self.tabs.addTab(self.voice_tab, "VOICE")
 
         # 3. Vision Tab
         self.vision_tab = self._create_vision_tab()
-        self.tabs.addTab(self.vision_tab, "👁️ Vision")
+        self.tabs.addTab(self.vision_tab, "VISION")
 
         # 4. Brain Tab
         self.brain_tab = self._create_brain_tab()
-        self.tabs.addTab(self.brain_tab, "🧠 Brain")
+        self.tabs.addTab(self.brain_tab, "BRAIN")
 
         # 5. General Tab
         self.general_tab = self._create_general_tab()
-        self.tabs.addTab(self.general_tab, "⚡ General")
+        self.tabs.addTab(self.general_tab, "GENERAL")
 
         # Bottom Buttons
         btn_layout = QHBoxLayout()
         btn_layout.setSpacing(10)
 
-        reset_btn = QPushButton("Reset Defaults")
+        reset_btn = QPushButton("RESET DEFAULTS")
         reset_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         reset_btn.setStyleSheet("""
             QPushButton {
-                background: rgba(255, 255, 255, 0.05);
+                background: rgba(255, 255, 255, 0.04);
                 color: #94a3b8;
                 border: 1px solid rgba(255, 255, 255, 0.1);
-                border-radius: 6px;
-                padding: 6px 14px;
+                border-radius: 2px;
+                padding: 7px 14px;
+                font-family: 'JetBrains Mono', 'Consolas', monospace;
+                font-size: 11px;
                 font-weight: 600;
             }
             QPushButton:hover {
-                color: #ef4444;
-                border-color: #ef4444;
+                color: #f87171;
+                border-color: #f87171;
             }
         """)
         reset_btn.clicked.connect(self._reset_defaults)
@@ -174,37 +181,43 @@ class SettingsDialog(QDialog):
 
         btn_layout.addStretch(1)
 
-        cancel_btn = QPushButton("Cancel")
+        cancel_btn = QPushButton("CANCEL")
         cancel_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         cancel_btn.setStyleSheet("""
             QPushButton {
-                background: rgba(255, 255, 255, 0.05);
-                color: #cbd5e1;
+                background: rgba(255, 255, 255, 0.04);
+                color: #94a3b8;
                 border: 1px solid rgba(255, 255, 255, 0.1);
-                border-radius: 6px;
-                padding: 6px 16px;
+                border-radius: 2px;
+                padding: 7px 16px;
+                font-family: 'JetBrains Mono', 'Consolas', monospace;
+                font-size: 11px;
                 font-weight: 600;
             }
             QPushButton:hover {
-                background: rgba(255, 255, 255, 0.1);
+                color: #f0f6fc;
+                border-color: rgba(56, 189, 248, 0.45);
             }
         """)
         cancel_btn.clicked.connect(self.reject)
         btn_layout.addWidget(cancel_btn)
 
-        save_btn = QPushButton("Save & Apply")
+        save_btn = QPushButton("SAVE & APPLY")
         save_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         save_btn.setStyleSheet("""
             QPushButton {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #6366f1, stop:1 #8b5cf6);
-                color: #ffffff;
-                font-weight: bold;
-                border-radius: 6px;
-                padding: 6px 20px;
+                background: #38bdf8;
+                color: #07090d;
+                font-family: 'JetBrains Mono', 'Consolas', monospace;
+                font-size: 11px;
+                font-weight: 700;
+                letter-spacing: 1px;
+                border-radius: 2px;
+                padding: 7px 20px;
                 border: none;
             }
             QPushButton:hover {
-                background: #4f46e5;
+                background: #7dd3fc;
             }
         """)
         save_btn.clicked.connect(self._save_and_apply)
@@ -289,24 +302,34 @@ class SettingsDialog(QDialog):
         vbox.addWidget(QLabel("<b>Speaker Output Device:</b>"))
         self.output_combo = QComboBox()
         self.output_combo.addItem("System Default", None)
+        saved_out_name = config.get("audio", "output_device_name")
+        saved_out_host = config.get("audio", "output_device_host_api")
+        saved_output = config.get("audio", "output_device_index")
+        matched_out_idx = -1
         try:
             import sounddevice as sd
             devices = sd.query_devices()
             seen = set()
             for i, d in enumerate(devices):
                 if d['max_output_channels'] > 0:
-                    name = f"{d['name']} ({d['hostapi']})"
-                    if name not in seen:
-                        seen.add(name)
-                        self.output_combo.addItem(name, i)
+                    raw_name = str(d['name'])
+                    host_api = int(d['hostapi'])
+                    key = f"{raw_name} ({host_api})"
+                    if key not in seen:
+                        seen.add(key)
+                        payload = {"index": i, "name": raw_name, "hostapi": host_api}
+                        self.output_combo.addItem(f"{raw_name} (API {host_api})", payload)
+                        pos = self.output_combo.count() - 1
+                        if saved_out_name and raw_name.lower().startswith(saved_out_name.lower()):
+                            if saved_out_host is None or host_api == int(saved_out_host):
+                                matched_out_idx = pos
+                        elif matched_out_idx < 0 and saved_output is not None and i == int(saved_output):
+                            matched_out_idx = pos
         except Exception as e:
             print(f"[Settings] Error querying output devices: {e}")
 
-        saved_output = config.get("audio", "output_device_index")
-        if saved_output is not None:
-            idx = self.output_combo.findData(int(saved_output))
-            if idx >= 0:
-                self.output_combo.setCurrentIndex(idx)
+        if matched_out_idx >= 0:
+            self.output_combo.setCurrentIndex(matched_out_idx)
 
         vbox.addWidget(self.output_combo)
 
@@ -348,13 +371,12 @@ class SettingsDialog(QDialog):
     def _create_voice_tab(self) -> QWidget:
         tab = QWidget()
         vbox = QVBoxLayout(tab)
-        vbox.setSpacing(14)
+        vbox.setSpacing(12)
 
         vbox.addWidget(QLabel("<b>Reference Voice for Cloning:</b>"))
         voice_row = QHBoxLayout()
         self.voice_combo = QComboBox()
 
-        # Scan speak_microservice for wav files
         speak_dir = os.path.join(
             os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
             "speak_microservice"
@@ -362,42 +384,102 @@ class SettingsDialog(QDialog):
         wav_files = glob.glob(os.path.join(speak_dir, "*.wav"))
         for wav in wav_files:
             fname = os.path.basename(wav)
-            self.voice_combo.addItem(fname, wav)
+            self.voice_combo.addItem(fname, os.path.abspath(wav))
 
-        saved_voice = config.get("voice", "default_voice", "default_voice.wav")
-        idx = self.voice_combo.findText(saved_voice)
+        saved_voice = str(config.get("voice", "default_voice", "default_voice.wav") or "default_voice.wav")
+        resolved_saved = saved_voice if os.path.isabs(saved_voice) else os.path.abspath(os.path.join(speak_dir, saved_voice))
+        idx = self.voice_combo.findData(resolved_saved)
+        if idx < 0:
+            idx = self.voice_combo.findText(os.path.basename(saved_voice))
         if idx >= 0:
             self.voice_combo.setCurrentIndex(idx)
-        elif os.path.exists(saved_voice):
-            self.voice_combo.addItem(os.path.basename(saved_voice), saved_voice)
+        elif os.path.exists(resolved_saved):
+            self.voice_combo.addItem(f"Custom: {os.path.basename(resolved_saved)}", resolved_saved)
             self.voice_combo.setCurrentIndex(self.voice_combo.count() - 1)
 
         voice_row.addWidget(self.voice_combo, stretch=1)
 
         browse_btn = QPushButton("📁 Browse...")
         browse_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        browse_btn.setStyleSheet("padding: 6px 12px; background: #1a2236; color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 6px;")
+        browse_btn.setStyleSheet(
+            "padding: 6px 12px; background: #1a2236; color: #38bdf8; "
+            "border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 6px;"
+        )
         browse_btn.clicked.connect(self._browse_voice_file)
         voice_row.addWidget(browse_btn)
-
         vbox.addLayout(voice_row)
 
+        # Base Speaker Accent + Clone Mode Row
+        voice_opts_row = QHBoxLayout()
+        voice_opts_row.setSpacing(10)
+
+        spkr_col = QVBoxLayout()
+        spkr_col.addWidget(QLabel("<b>Base Speaker Accent:</b>"))
+        self.base_speaker_combo = QComboBox()
+        for label, val in [
+            ("American English (EN-US)", "EN-US"),
+            ("Neutral English (EN-Default)", "EN-Default"),
+            ("Indian English (EN_INDIA)", "EN_INDIA"),
+            ("British English (EN-BR)", "EN-BR"),
+            ("Australian English (EN-AU)", "EN-AU"),
+        ]:
+            self.base_speaker_combo.addItem(label, val)
+        b_idx = self.base_speaker_combo.findData(config.get("voice", "base_speaker", "EN-US"))
+        if b_idx >= 0:
+            self.base_speaker_combo.setCurrentIndex(b_idx)
+        spkr_col.addWidget(self.base_speaker_combo)
+        voice_opts_row.addLayout(spkr_col, stretch=1)
+
+        clone_col = QVBoxLayout()
+        clone_col.addWidget(QLabel("<b>Voice Cloning Mode:</b>"))
+        self.clone_mode_combo = QComboBox()
+        for label, val in [
+            ("Auto (44.1 kHz Direct unless custom voice)", "auto"),
+            ("Always Clone (OpenVoice 22.05 kHz)", "always"),
+            ("Off (Base Speaker Only — Fastest)", "off"),
+        ]:
+            self.clone_mode_combo.addItem(label, val)
+        c_idx = self.clone_mode_combo.findData(config.get("voice", "clone_mode", "auto"))
+        if c_idx >= 0:
+            self.clone_mode_combo.setCurrentIndex(c_idx)
+        clone_col.addWidget(self.clone_mode_combo)
+        voice_opts_row.addLayout(clone_col, stretch=1)
+        vbox.addLayout(voice_opts_row)
+
         # Voice Speech Speed
-        speed_val = config.get("voice", "speed", 1.0)
+        speed_val = float(config.get("voice", "speed", 1.0))
         self.speed_lbl = QLabel(f"<b>Speech Speed:</b> {speed_val:.1f}x")
         vbox.addWidget(self.speed_lbl)
 
         self.speed_slider = QSlider(Qt.Orientation.Horizontal)
         self.speed_slider.setRange(8, 14)  # 0.8x to 1.4x
-        self.speed_slider.setValue(int(speed_val * 10))
+        self.speed_slider.setValue(int(round(speed_val * 10)))
         self.speed_slider.valueChanged.connect(
             lambda v: self.speed_lbl.setText(f"<b>Speech Speed:</b> {v/10.0:.1f}x")
         )
         vbox.addWidget(self.speed_slider)
 
-        notice = QLabel("💡 <i>Tip: Reference audio should be 5–15 seconds of clean, clear speech with minimal background noise.</i>")
+        # Naturalness / Expressiveness (sdp_ratio)
+        sdp_val = float(config.get("voice", "sdp_ratio", 0.45))
+        self.expr_lbl = QLabel(f"<b>Natural Cadence / Expressiveness:</b> {sdp_val:.2f} (Higher = More Natural Rhythm)")
+        vbox.addWidget(self.expr_lbl)
+
+        self.expr_slider = QSlider(Qt.Orientation.Horizontal)
+        self.expr_slider.setRange(15, 70)
+        self.expr_slider.setValue(int(round(sdp_val * 100)))
+        self.expr_slider.valueChanged.connect(
+            lambda v: self.expr_lbl.setText(
+                f"<b>Natural Cadence / Expressiveness:</b> {v/100.0:.2f} (Higher = More Natural Rhythm)"
+            )
+        )
+        vbox.addWidget(self.expr_slider)
+
+        notice = QLabel(
+            "💡 <i>Tip: 'Auto' skips redundant voice conversion when your reference matches the base voice, "
+            "delivering crisp 44.1 kHz audio ~3x faster and saving ~260 MB VRAM.</i>"
+        )
         notice.setWordWrap(True)
-        notice.setStyleSheet("color: #64748b; font-size: 12px; margin-top: 10px;")
+        notice.setStyleSheet("color: #64748b; font-size: 12px; margin-top: 8px;")
         vbox.addWidget(notice)
 
         vbox.addStretch(1)
@@ -594,7 +676,7 @@ class SettingsDialog(QDialog):
         self.brain_model_combo.addItem(
             "Auto (Hardware-Adaptive — fits 4 GB VRAM)", "auto"
         )
-        known_choices = ["qwen3:1.7b", "qwen2.5:3b", "qwen3:4b", "qwen2.5:1.5b"]
+        known_choices = ["qwen3.5:2b", "qwen3:1.7b", "qwen2.5:3b", "qwen3:4b", "qwen2.5:1.5b"]
         installed: list[str] = []
         try:
             parent = self.parent()
@@ -610,7 +692,7 @@ class SettingsDialog(QDialog):
                 finally:
                     cli.close()
             for m in installed:
-                if m not in known_choices:
+                if m not in known_choices and "embed" not in m.lower():
                     known_choices.append(m)
         except Exception:
             installed = []
@@ -887,7 +969,15 @@ class SettingsDialog(QDialog):
             in_name = None
             in_host = None
 
-        out_dev = self.output_combo.currentData()
+        out_data = self.output_combo.currentData()
+        if isinstance(out_data, dict):
+            out_dev = out_data.get("index")
+            out_name = out_data.get("name")
+            out_host = out_data.get("hostapi")
+        else:
+            out_dev = out_data
+            out_name = None
+            out_host = None
         ww_thresh = self.ww_slider.value() / 100.0
         silence_thresh = self.silence_slider.value() / 10.0
         ww_model = self.ww_model_combo.currentData() or "dhatri.onnx"
@@ -898,6 +988,8 @@ class SettingsDialog(QDialog):
             "input_device_name": in_name,
             "input_device_host_api": in_host,
             "output_device_index": out_dev,
+            "output_device_name": out_name,
+            "output_device_host_api": out_host,
             "wake_word_threshold": ww_thresh,
             "silence_threshold": silence_thresh,
             "wake_word_model": ww_model,
@@ -907,10 +999,16 @@ class SettingsDialog(QDialog):
         # Voice
         voice_data = self.voice_combo.currentData() or self.voice_combo.currentText()
         speed = self.speed_slider.value() / 10.0
+        base_speaker = self.base_speaker_combo.currentData() or "EN-US"
+        clone_mode = self.clone_mode_combo.currentData() or "auto"
+        sdp_ratio = self.expr_slider.value() / 100.0
 
         config.update_section("voice", {
             "default_voice": voice_data,
-            "speed": speed
+            "base_speaker": base_speaker,
+            "clone_mode": clone_mode,
+            "speed": speed,
+            "sdp_ratio": sdp_ratio,
         })
 
         # Vision

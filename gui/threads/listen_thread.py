@@ -13,6 +13,9 @@ from PyQt6.QtCore import QThread, pyqtSignal
 from config_manager import config
 
 
+from gui.threads._import_guard import ML_IMPORT_LOCK, preimport_base_ml
+
+
 class ListenThread(QThread):
     """Supervises listen_worker, restarts on crashes, and forwards GUI signals."""
 
@@ -153,7 +156,9 @@ class ListenThread(QThread):
 
     def run(self) -> None:
         try:
-            from listen_microservice.main import listen_worker
+            with ML_IMPORT_LOCK:
+                preimport_base_ml()
+                from listen_microservice.main import listen_worker
         except ImportError as exc:
             err = f"Error importing listen microservice: {exc}"
             print(f"[Dhatri Listen] {err}")

@@ -1,239 +1,311 @@
-from PyQt6.QtCore import QThread, pyqtSignal
+"""Non-blocking TTS QThread with lookahead pipelining and generation-ID cancellation."""
+
+from __future__ import annotations
+
+import os
 import queue
 import threading
-import os
+from typing import Any
+
+from PyQt6.QtCore import QThread, pyqtSignal
+
+from gui.threads._import_guard import ML_IMPORT_LOCK, ensure_transformers_ready, preimport_base_ml
+
 from config_manager import config
+from speak_microservice.audio_post import GaplessAudioPlayer
 from speak_microservice.text_normalizer import normalize_for_speech
 
 
 class SpeakThread(QThread):
-    # Signals for the GUI to react to speaking state changes
+    """Background QThread driving TTSEngine + GaplessAudioPlayer for real-time voice output."""
+
     speaking_started = pyqtSignal()
     speaking_finished = pyqtSignal()
+    speaking_rms = pyqtSignal(float)
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
-        self.text_queue = queue.Queue()
-        self.audio_queue = None
+        self.text_queue: queue.Queue = queue.Queue()
+        self._state_lock = threading.Lock()
         self._run_flag = True
-        self._interrupted = False
+        self._generation = 0
+        self._synthesizing = False
         self.is_speaking = False
         self.engine = None
-        self._sd = None
-        self._tts_cls = None
         self._load_failed = False
 
-        # Load voice settings from config
-        configured_voice = config.get("voice", "default_voice", "default_voice.wav")
-        speak_dir = os.path.join(
+        self._speak_dir = os.path.join(
             os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
             "speak_microservice",
         )
-        self.default_voice_path = (
-            os.path.join(speak_dir, configured_voice)
-            if not os.path.isabs(configured_voice)
-            else configured_voice
+        configured_voice = config.get("voice", "default_voice", "default_voice.wav")
+        self.default_voice_path = self._resolve_voice_path(configured_voice)
+        self.is_muted = bool(config.get("voice", "is_muted", False))
+
+        self.player = GaplessAudioPlayer(
+            maxsize=16,
+            device_index=config.get("audio", "output_device_index"),
+            device_name=config.get("audio", "output_device_name"),
+            host_api=config.get("audio", "output_device_host_api"),
+            on_idle=self._on_player_idle,
+            on_rms=self._on_player_rms,
         )
-        self.is_muted = config.get("voice", "is_muted", False)
 
-    def reset_interrupt(self):
-        """Clear interrupt flag cleanly at the start of a new user turn."""
-        self._interrupted = False
+    def _resolve_voice_path(self, configured_voice: str) -> str:
+        if not configured_voice:
+            return os.path.join(self._speak_dir, "default_voice.wav")
+        if os.path.isabs(configured_voice):
+            return configured_voice
+        return os.path.join(self._speak_dir, configured_voice)
 
-    def speak(self, text: str):
-        """Clean and queue text for speech synthesis."""
-        if not self.is_muted and not self._interrupted:
-            cleaned = normalize_for_speech(text)
-            if cleaned:
-                self.text_queue.put(cleaned)
+    def _get_effective_voice_path(self) -> str | None:
+        if os.path.exists(self.default_voice_path):
+            return self.default_voice_path
+        for fallback_name in ("default_voice.wav", "test_reference.wav"):
+            cand = os.path.join(self._speak_dir, fallback_name)
+            if os.path.exists(cand):
+                return cand
+        return None
 
-    def interrupt(self):
-        """Immediately cut off audio playback and flush pending speeches."""
-        self._interrupted = True
+    def _on_player_rms(self, rms: float) -> None:
+        if self._run_flag and not self.is_muted:
+            self.speaking_rms.emit(rms)
 
-        if self._sd is not None:
-            try:
-                self._sd.stop()
-            except Exception:
-                pass
+    def _on_player_idle(self) -> None:
+        self._refresh_speaking_state()
 
-        while not self.text_queue.empty():
-            try:
-                self.text_queue.get_nowait()
-            except queue.Empty:
-                break
+    def is_active(self) -> bool:
+        """Return True while synthesizing, playing buffered audio, or queued to speak."""
+        player_busy = self.player.is_busy
+        with self._state_lock:
+            return (
+                self._run_flag
+                and not self.is_muted
+                and (self._synthesizing or player_busy or not self.text_queue.empty())
+            )
 
-        if self.audio_queue is not None:
-            while not self.audio_queue.empty():
-                try:
-                    self.audio_queue.get_nowait()
-                    self.audio_queue.task_done()
-                except (queue.Empty, ValueError):
-                    break
+    def _refresh_speaking_state(self) -> None:
+        player_busy = self.player.is_busy
+        emit_signal: str | None = None
+        with self._state_lock:
+            active = (
+                self._run_flag
+                and not self.is_muted
+                and (self._synthesizing or player_busy or not self.text_queue.empty())
+            )
+            if active and not self.is_speaking:
+                self.is_speaking = True
+                emit_signal = "started"
+            elif not active and self.is_speaking:
+                self.is_speaking = False
+                emit_signal = "finished"
 
-        if self.is_speaking:
-            self.is_speaking = False
+        if emit_signal == "started":
+            self.speaking_started.emit()
+        elif emit_signal == "finished":
             self.speaking_finished.emit()
 
-    def set_muted(self, muted: bool):
-        self.is_muted = muted
-        config.set("voice", "is_muted", muted)
+    def reset_interrupt(self) -> None:
+        """Retained for turn-boundary compatibility; generation IDs prevent stale playback races."""
+        return None
+
+    def speak(self, text: str) -> None:
+        """Normalize and queue text tagged with the active utterance generation."""
+        with self._state_lock:
+            if self.is_muted or not self._run_flag:
+                return
+            gen_id = self._generation
+
+        cleaned = normalize_for_speech(text)
+        if cleaned:
+            self.text_queue.put((gen_id, cleaned))
+
+    def interrupt(self) -> None:
+        """Immediately abort active speech, flush queues, and bump utterance generation."""
+        emit_finished = False
+        with self._state_lock:
+            self._generation += 1
+            self._synthesizing = False
+            while not self.text_queue.empty():
+                try:
+                    self.text_queue.get_nowait()
+                except queue.Empty:
+                    break
+            if self.is_speaking:
+                self.is_speaking = False
+                emit_finished = True
+
+        self.player.interrupt()
+        if emit_finished:
+            self.speaking_finished.emit()
+
+    def set_muted(self, muted: bool) -> None:
+        with self._state_lock:
+            self.is_muted = bool(muted)
+        config.set("voice", "is_muted", bool(muted))
         if muted:
             self.interrupt()
+
+    def set_voice(self, voice_path: str) -> None:
+        """Update the cloned reference voice while preserving external paths in config."""
+        resolved = self._resolve_voice_path(voice_path)
+        if not os.path.exists(resolved):
+            return
+
+        self.default_voice_path = resolved
+        norm_resolved = os.path.normcase(os.path.abspath(resolved))
+        norm_speak_dir = os.path.normcase(os.path.abspath(self._speak_dir))
+        if os.path.dirname(norm_resolved) == norm_speak_dir:
+            stored_val = os.path.basename(resolved)
         else:
-            self._interrupted = False
+            stored_val = os.path.abspath(resolved)
+        config.set("voice", "default_voice", stored_val)
 
-    def set_voice(self, voice_path: str):
-        """Change the reference cloned voice."""
-        if os.path.exists(voice_path):
-            self.default_voice_path = voice_path
-            config.set("voice", "default_voice", os.path.basename(voice_path))
-            if self.engine:
-                try:
-                    self.engine.get_target_speaker_embedding(voice_path)
-                except Exception as e:
-                    print(f"[Dhatri Speak] Warning pre-warming voice: {e}")
+        if self.engine is not None:
+            try:
+                self.engine.get_target_speaker_embedding(resolved)
+            except Exception as exc:
+                print(f"[Dhatri Speak] Warning pre-warming voice: {exc}")
 
-    def _audio_player_worker(self, audio_queue, sd):
-        """Background worker that plays audio chunks from the queue."""
-        while True:
-            item = audio_queue.get()
-            if item is None:
-                audio_queue.task_done()
-                break
+    def reload_config(self) -> None:
+        """Apply live audio output device and voice synthesis settings."""
+        self.player.set_output_device(
+            device_index=config.get("audio", "output_device_index"),
+            device_name=config.get("audio", "output_device_name"),
+            host_api=config.get("audio", "output_device_host_api"),
+        )
+        if self.engine is not None:
+            self.engine.configure(
+                base_speaker=config.get("voice", "base_speaker", "EN-US"),
+                clone_mode=config.get("voice", "clone_mode", "auto"),
+                sdp_ratio=config.get("voice", "sdp_ratio", 0.45),
+                noise_scale=config.get("voice", "noise_scale", 0.65),
+                noise_scale_w=config.get("voice", "noise_scale_w", 0.85),
+                vc_tau=config.get("voice", "vc_tau", 0.55),
+            )
 
-            sample_rate, chunk = item
-            if not self._interrupted and not self.is_muted:
-                try:
-                    sd.play(chunk, sample_rate)
-                    sd.wait()
-                except Exception as e:
-                    if not self._interrupted:
-                        print(f"[Dhatri Speak] Playback error in worker: {e}")
-            audio_queue.task_done()
+    def get_diagnostics(self) -> dict[str, Any]:
+        """Return live Speak status and engine latency metrics."""
+        if self.engine is None:
+            status = "Muted (Lazy)" if self.is_muted else ("Error" if self._load_failed else "Loading...")
+            return {
+                "status": status,
+                "loaded": False,
+                "is_muted": self.is_muted,
+                "voice": os.path.basename(self.default_voice_path),
+                "base_speaker": config.get("voice", "base_speaker", "EN-US"),
+                "clone_mode": config.get("voice", "clone_mode", "auto"),
+            }
+        diag = self.engine.get_diagnostics()
+        diag["loaded"] = True
+        diag["status"] = "Muted" if self.is_muted else "Active"
+        diag["is_muted"] = self.is_muted
+        diag["voice"] = os.path.basename(self.default_voice_path)
+        return diag
 
     def _ensure_engine_loaded(self) -> bool:
-        """Lazily load TTSEngine on demand (saves ~800-1000 MB VRAM when started muted)."""
+        """Lazily import and load TTSEngine on demand (saves import time & VRAM when muted)."""
         if self.engine is not None:
             return True
-        if self._load_failed or self._tts_cls is None:
+        if self._load_failed:
             return False
 
-        if not os.path.exists(self.default_voice_path):
-            fallback_voice = os.path.join(
-                os.path.dirname(self.default_voice_path), "test_reference.wav"
+        voice_path = self._get_effective_voice_path()
+        if voice_path is None:
+            print(
+                f"[Dhatri Speak] Warning: no reference voice found at {self.default_voice_path}; "
+                "falling back to direct base speaker."
             )
-            if os.path.exists(fallback_voice):
-                import shutil
-
-                print(f"[Dhatri Speak] Setting default voice from {fallback_voice}")
-                shutil.copyfile(fallback_voice, self.default_voice_path)
-            else:
-                print(
-                    f"[Dhatri Speak] ERROR: default_voice.wav not found at {self.default_voice_path}"
-                )
-                self._load_failed = True
-                return False
 
         print("[Dhatri Speak] Initializing TTS Engine...")
         try:
-            self.engine = self._tts_cls(preload_voice=self.default_voice_path)
+            import time as _time
+
+            _time.sleep(0.05)
+            with ML_IMPORT_LOCK:
+                preimport_base_ml()
+                ensure_transformers_ready()
+                from melo.api import TTS  # noqa: F401
+                from openvoice.api import ToneColorConverter  # noqa: F401
+                from speak_microservice.tts_engine import TTSEngine
+
+            self.engine = TTSEngine(
+                preload_voice=voice_path,
+                base_speaker=config.get("voice", "base_speaker", "EN-US"),
+                clone_mode=config.get("voice", "clone_mode", "auto"),
+                sdp_ratio=float(config.get("voice", "sdp_ratio", 0.45)),
+                noise_scale=float(config.get("voice", "noise_scale", 0.65)),
+                noise_scale_w=float(config.get("voice", "noise_scale_w", 0.85)),
+                vc_tau=float(config.get("voice", "vc_tau", 0.55)),
+            )
             print("[Dhatri Speak] TTS Engine ready!")
             return True
-        except Exception as e:
-            print(f"[Dhatri Speak] Error starting TTS Engine: {e}")
+        except Exception as exc:
+            print(f"[Dhatri Speak] Error starting TTS Engine: {exc}")
             self._load_failed = True
             return False
 
-    def run(self):
-        try:
-            from speak_microservice.tts_engine import TTSEngine
-            import sounddevice as sd
+    def _is_generation_valid(self, gen_id: int) -> bool:
+        with self._state_lock:
+            return self._run_flag and not self.is_muted and gen_id == self._generation
 
-            self._tts_cls = TTSEngine
-            self._sd = sd
-        except ImportError as e:
-            print(f"[Dhatri Speak] Error importing TTS engine or sounddevice: {e}")
-            return
-
-        output_dev = config.get("audio", "output_device_index")
-        if output_dev is not None:
-            try:
-                curr_in, _ = sd.default.device
-                sd.default.device = (curr_in, int(output_dev))
-                print(f"[Dhatri Speak] Using custom output device index: {output_dev}")
-            except Exception as e:
-                print(f"[Dhatri Speak] Warning setting output device: {e}")
-
+    def run(self) -> None:
+        self.player.start()
         lazy_muted = bool(config.get("brain", "lazy_load_tts_when_muted", True))
         if self.is_muted and lazy_muted:
-            print("[Dhatri Speak] Voice is muted — deferring TTS VRAM load until unmuted.")
+            print("[Dhatri Speak] Voice is muted — deferring TTS import & VRAM load until unmuted.")
         else:
             self._ensure_engine_loaded()
 
-        self.audio_queue = queue.Queue(maxsize=4)
-        player_thread = threading.Thread(
-            target=self._audio_player_worker, args=(self.audio_queue, sd), daemon=True
-        )
-        player_thread.start()
-
         while self._run_flag:
             try:
-                # If unmuted later after deferred startup, warm up TTS while idle
-                if (
-                    not self.is_muted
-                    and self.engine is None
-                    and not self._load_failed
-                ):
+                if not self.is_muted and self.engine is None and not self._load_failed:
                     self._ensure_engine_loaded()
 
-                text = self.text_queue.get(timeout=0.1)
-                if text is None:
+                item = self.text_queue.get(timeout=0.1)
+                if item is None:
                     break
 
-                if not text or not str(text).strip() or self.is_muted or self._interrupted:
+                gen_id, text = item
+                if not text or not str(text).strip() or not self._is_generation_valid(gen_id):
                     continue
 
-                if not self._ensure_engine_loaded():
-                    continue
-
-                self._interrupted = False
-                self.is_speaking = True
-                self.speaking_started.emit()
+                with self._state_lock:
+                    if not self._run_flag or self.is_muted or gen_id != self._generation:
+                        continue
+                    self._synthesizing = True
+                self._refresh_speaking_state()
 
                 try:
-                    speed = config.get("voice", "speed", 1.0)
+                    if not self._ensure_engine_loaded():
+                        continue
+                    speed = float(config.get("voice", "speed", 1.0))
+                    voice_ref = self._get_effective_voice_path()
                     for sample_rate, audio_chunk in self.engine.generate_stream(
-                        text, self.default_voice_path, speed=speed
+                        text, voice_ref, speed=speed, normalize=False
                     ):
-                        if not self._run_flag or self.is_muted or self._interrupted:
+                        if not self._is_generation_valid(gen_id):
                             break
-                        self.audio_queue.put((sample_rate, audio_chunk))
-
-                    if not self._interrupted:
-                        self.audio_queue.join()
-                except Exception as e:
-                    if not self._interrupted:
-                        print(f"[Dhatri Speak] Error during generation/playback: {e}")
+                        if not self.player.enqueue(sample_rate, audio_chunk, gen_id):
+                            break
+                except Exception as exc:
+                    if self._is_generation_valid(gen_id):
+                        print(f"[Dhatri Speak] Error during generation/playback: {exc}")
                 finally:
-                    if self.is_speaking:
-                        self.is_speaking = False
-                        self.speaking_finished.emit()
+                    with self._state_lock:
+                        self._synthesizing = False
+                    self._refresh_speaking_state()
 
             except queue.Empty:
                 continue
-            except Exception as e:
-                print(f"[Dhatri Speak] Error during playback loop: {e}")
+            except Exception as exc:
+                print(f"[Dhatri Speak] Error during playback loop: {exc}")
 
-        if self.audio_queue:
-            try:
-                self.audio_queue.put(None, timeout=2)
-            except queue.Full:
-                pass
-            player_thread.join(timeout=3)
+        self.player.stop()
 
-    def stop(self):
-        self._run_flag = False
+    def stop(self) -> None:
+        with self._state_lock:
+            self._run_flag = False
         self.interrupt()
         self.text_queue.put(None)
         self.wait(5000)

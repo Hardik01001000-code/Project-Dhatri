@@ -84,3 +84,13 @@ class VisualizerOverlay(QWidget):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(244, 63, 94, int(60 + self.smoothed_rms * 80)))
             painter.drawEllipse(center, base_r, base_r)
+            return
+
+        if self.state == "SPEAKING":
+            base_r = 42.0
+            dynamic_r = base_r + self.smoothed_rms * 70.0
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(16, 185, 129, 75), 1.8))
+            painter.drawEllipse(center, dynamic_r, dynamic_r)
+            painter.setPen(QPen(QColor(52, 211, 153, 45), 1.2))
+            painter.drawEllipse(center, dynamic_r + 18, dynamic_r + 18)

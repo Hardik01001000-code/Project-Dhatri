@@ -20,6 +20,9 @@ from brain.core import DhatriEngine
 from brain.sentence_streamer import SentenceStreamer
 
 
+from gui.threads._import_guard import ML_IMPORT_LOCK, preimport_base_ml
+
+
 class BrainThread(QThread):
     """Background QThread running DhatriEngine without blocking the GUI."""
 
@@ -35,6 +38,7 @@ class BrainThread(QThread):
     request_complete = pyqtSignal(int, str)
     request_cancelled = pyqtSignal(int)
     request_error = pyqtSignal(int, str)
+    reminder_due = pyqtSignal(str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -87,7 +91,12 @@ class BrainThread(QThread):
 
     def run(self) -> None:
         try:
-            self.engine = DhatriEngine()
+            with ML_IMPORT_LOCK:
+                preimport_base_ml()
+            # DhatriEngine initialization loads SQLite and spawns background Ollama
+            # warmup without touching PyTorch/Transformers, so keeping it outside
+            # ML_IMPORT_LOCK avoids blocking SpeakThread/ListenThread imports.
+            self.engine = DhatriEngine(speak_callback=self._on_reminder_due)
         except Exception as exc:
             msg = f"Failed to initialize Brain Engine: {exc}"
             self.error_occurred.emit(msg)
@@ -174,6 +183,10 @@ class BrainThread(QThread):
                 if self._active_cancel_event is cancel_event:
                     self._active_cancel_event = None
 
+    def _on_reminder_due(self, announcement: str) -> None:
+        if self._run_flag and announcement:
+            self.reminder_due.emit(announcement)
+
     def clear_conversation(self) -> None:
         self.cancel_current()
         if self.engine:
@@ -183,4 +196,4 @@ class BrainThread(QThread):
         self._run_flag = False
         self.cancel_current()
         self._prompt_queue.put(None)
-        self.wait(timeout=5000)
+        self.wait(5000)

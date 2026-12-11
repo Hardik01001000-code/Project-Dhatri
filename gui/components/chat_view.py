@@ -1,235 +1,220 @@
-import html
+"""CyberLife FUI Dialogue Stream (Screen 2 Left Column).
+
+Preserves the complete streaming, markdown, code-card, and system-notice API
+while adopting the smoked-glass corner-bracket aesthetic from Project Dhatri.
+"""
+
+from __future__ import annotations
+
 import datetime
+import html
 import re
-from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
-    QScrollArea, QFrame, QPushButton, QApplication, QSizePolicy
-)
-from PyQt6.QtCore import Qt, pyqtSignal, QTimer
+
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QCursor
+from PyQt6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+
+from gui.components.fui_widgets import HudGlassFrame
+from gui.styles import (
+    COLOR_BG,
+    COLOR_PRIMARY,
+    COLOR_SECONDARY,
+    COLOR_TEXT_MUTED,
+    COLOR_TEXT_PRIMARY,
+    COLOR_TEXT_SECONDARY,
+    FONT_BODY,
+    FONT_DISPLAY,
+    FONT_MONO,
+)
+
 
 class CodeCardWidget(QFrame):
-    """Sleek dark card for displaying syntax-formatted code snippets with a 1-click copy button."""
-    def __init__(self, code_text: str, language: str = "CODE", parent=None):
+    """Dark FUI syntax-formatted code block with 1-click copy action."""
+
+    def __init__(self, code_text: str, language: str = "CODE", parent=None) -> None:
         super().__init__(parent)
         self.code_text = code_text.strip()
-        self.setStyleSheet("""
-            QFrame {
-                background-color: #070a12;
-                border: 1px solid rgba(56, 189, 248, 0.22);
-                border-radius: 8px;
-            }
-        """)
+        self.setStyleSheet(
+            f"QFrame {{ background-color: {COLOR_BG}; "
+            f"border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 2px; }}"
+        )
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 10)
         layout.setSpacing(6)
 
         hdr = QHBoxLayout()
-        hdr.setContentsMargins(0, 0, 0, 0)
-        lang_badge = QLabel(f"⌨️ {language.upper() if language else 'CODE'}")
-        lang_badge.setStyleSheet("color: #38bdf8; font-size: 10px; font-weight: 800; letter-spacing: 0.5px;")
+        hdr.setContentsMargins(0, 0, 0, 6)
+        lang_badge = QLabel(f"{language.upper() if language else 'CODE'} // SNIPPET")
+        lang_badge.setStyleSheet(
+            f"color: {COLOR_TEXT_MUTED}; font-family: {FONT_MONO}; "
+            f"font-size: 10px; font-weight: 600; letter-spacing: 1.2px;"
+        )
         hdr.addWidget(lang_badge)
         hdr.addStretch(1)
 
-        copy_btn = QPushButton("Copy Code")
-        copy_btn.setFixedSize(70, 22)
+        copy_btn = QPushButton("COPY")
+        copy_btn.setFixedSize(56, 22)
         copy_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        copy_btn.setStyleSheet("""
-            QPushButton {
-                background: rgba(255, 255, 255, 0.06);
-                color: #94a3b8;
-                border: 1px solid rgba(255, 255, 255, 0.1);
-                border-radius: 4px;
-                font-size: 10px;
-                font-weight: 600;
-                padding: 0px;
-            }
-            QPushButton:hover {
-                background: rgba(56, 189, 248, 0.2);
-                color: #ffffff;
-                border-color: #38bdf8;
-            }
-        """)
+        copy_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {COLOR_PRIMARY}; "
+            f"border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 2px; "
+            f"font-family: {FONT_MONO}; font-size: 10px; font-weight: 600; padding: 0px; }}"
+            f"QPushButton:hover {{ background: rgba(56, 189, 248, 0.12); "
+            f"border-color: {COLOR_PRIMARY}; }}"
+        )
         copy_btn.clicked.connect(lambda: self._copy(copy_btn))
         hdr.addWidget(copy_btn)
         layout.addLayout(hdr)
+
+        divider = QFrame()
+        divider.setFixedHeight(1)
+        divider.setStyleSheet("background: rgba(255, 255, 255, 0.08); border: none;")
+        layout.addWidget(divider)
 
         code_lbl = QLabel()
         code_lbl.setWordWrap(True)
         code_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         code_lbl.setText(self.code_text)
-        code_lbl.setStyleSheet("""
-            color: #e2e8f0;
-            font-family: 'Consolas', 'Courier New', monospace;
-            font-size: 12px;
-            line-height: 1.45;
-            padding: 4px 0px;
-        """)
+        code_lbl.setStyleSheet(
+            f"color: {COLOR_TEXT_SECONDARY}; font-family: {FONT_MONO}; "
+            f"font-size: 11px; line-height: 1.45; padding-top: 4px;"
+        )
         layout.addWidget(code_lbl)
 
-    def _copy(self, btn):
+    def _copy(self, btn: QPushButton) -> None:
         QApplication.clipboard().setText(self.code_text)
-        btn.setText("Copied!")
-        QTimer.singleShot(1500, lambda: btn.setText("Copy Code"))
+        btn.setText("COPIED")
+        QTimer.singleShot(1400, btn, lambda b=btn: b.setText("COPY"))
 
-class SuggestionChip(QPushButton):
-    def __init__(self, text, icon="✦", parent=None):
-        super().__init__(f"{icon}  {text}", parent)
-        self.raw_text = text
-        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.setStyleSheet("""
-            QPushButton {
-                background-color: rgba(255, 255, 255, 0.05);
-                color: #c4b5fd;
-                border: 1px solid rgba(139, 92, 246, 0.3);
-                border-radius: 14px;
-                padding: 8px 16px;
-                font-size: 13px;
-                font-weight: 500;
-                text-align: left;
-            }
-            QPushButton:hover {
-                background-color: rgba(139, 92, 246, 0.2);
-                border-color: #8b5cf6;
-                color: #ffffff;
-            }
-            QPushButton:pressed {
-                background-color: rgba(139, 92, 246, 0.35);
-            }
-        """)
 
 class UserMessageWidget(QWidget):
-    def __init__(self, text, timestamp=None, parent=None):
+    """Tactical glass card representing a user message."""
+
+    def __init__(self, text: str, timestamp: str | None = None, sender: str = "USER", parent=None) -> None:
         super().__init__(parent)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 6, 10, 6)
-        layout.setSpacing(8)
-        
-        layout.addStretch(1)
-        
-        bubble_container = QFrame()
-        bubble_container.setStyleSheet("""
-            QFrame {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #4f46e5, stop:1 #7c3aed);
-                border-radius: 16px;
-                border: 1px solid rgba(255, 255, 255, 0.15);
-            }
-        """)
-        bubble_layout = QVBoxLayout(bubble_container)
-        bubble_layout.setContentsMargins(16, 10, 16, 10)
-        bubble_layout.setSpacing(4)
-        
-        # Message text (escape HTML to prevent angle brackets being interpreted as tags)
-        text_label = QLabel(html.escape(text))
-        text_label.setWordWrap(True)
-        text_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        text_label.setStyleSheet("color: #ffffff; font-size: 14px; font-weight: 500; line-height: 1.4;")
-        bubble_layout.addWidget(text_label)
-        
-        # Time stamp
-        time_str = timestamp or datetime.datetime.now().strftime("%I:%M %p")
-        meta_label = QLabel(time_str)
-        meta_label.setStyleSheet("color: rgba(255, 255, 255, 0.65); font-size: 10px; font-weight: 400;")
-        meta_label.setAlignment(Qt.AlignmentFlag.AlignRight)
-        bubble_layout.addWidget(meta_label)
-        
-        layout.addWidget(bubble_container)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(2, 4, 2, 4)
+
+        card = QFrame()
+        card.setStyleSheet(
+            "QFrame { background-color: rgba(255, 255, 255, 0.03); "
+            "border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 2px; }"
+        )
+        c_lay = QVBoxLayout(card)
+        c_lay.setContentsMargins(14, 10, 14, 10)
+        c_lay.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        sender_lbl = QLabel(sender.upper())
+        sender_lbl.setStyleSheet(
+            f"color: {COLOR_TEXT_PRIMARY}; font-family: {FONT_MONO}; "
+            f"font-size: 10px; font-weight: 600; letter-spacing: 1.4px;"
+        )
+        hdr.addWidget(sender_lbl)
+        hdr.addStretch(1)
+
+        time_str = timestamp or datetime.datetime.now().strftime("%H:%M:%S")
+        meta_lbl = QLabel(time_str)
+        meta_lbl.setStyleSheet(
+            f"color: {COLOR_TEXT_MUTED}; font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1px;"
+        )
+        hdr.addWidget(meta_lbl)
+        c_lay.addLayout(hdr)
+
+        text_lbl = QLabel(html.escape(text))
+        text_lbl.setWordWrap(True)
+        text_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        text_lbl.setStyleSheet(
+            f"color: {COLOR_TEXT_PRIMARY}; font-family: {FONT_BODY}; font-size: 13px; line-height: 1.5;"
+        )
+        c_lay.addWidget(text_lbl)
+
+        layout.addWidget(card)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
+
 class AiMessageWidget(QWidget):
-    def __init__(self, text="", timestamp=None, streaming=False, parent=None):
+    """Dhatri response card with signature cyan 2px left-border accent."""
+
+    def __init__(self, text: str = "", timestamp: str | None = None, streaming: bool = False, parent=None) -> None:
         super().__init__(parent)
         self._raw_text = text or ""
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 6, 10, 6)
-        layout.setSpacing(12)
-        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-
-        # Avatar badge
-        avatar = QLabel("✦")
-        avatar.setFixedSize(32, 32)
-        avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        avatar.setStyleSheet("""
-            QLabel {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #06b6d4, stop:1 #8b5cf6);
-                color: #ffffff;
-                font-size: 16px;
-                font-weight: bold;
-                border-radius: 16px;
-            }
-        """)
-        layout.addWidget(avatar, alignment=Qt.AlignmentFlag.AlignTop)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(2, 4, 2, 4)
 
         bubble_container = QFrame()
-        bubble_container.setStyleSheet("""
-            QFrame {
-                background-color: #151c2c;
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 16px;
-            }
-        """)
+        bubble_container.setStyleSheet(
+            f"QFrame {{ background-color: rgba(7, 9, 13, 0.65); "
+            f"border: 1px solid rgba(255, 255, 255, 0.06); "
+            f"border-left: 2px solid {COLOR_PRIMARY}; border-radius: 2px; }}"
+        )
         self.bubble_layout = QVBoxLayout(bubble_container)
-        self.bubble_layout.setContentsMargins(16, 12, 16, 12)
+        self.bubble_layout.setContentsMargins(14, 12, 14, 12)
         self.bubble_layout.setSpacing(8)
 
-        # Sender name & meta header
-        header_layout = QHBoxLayout()
-        header_layout.setContentsMargins(0, 0, 0, 0)
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
 
         name_label = QLabel("DHATRI")
-        name_label.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: 800; letter-spacing: 1px;")
-        header_layout.addWidget(name_label)
+        name_label.setStyleSheet(
+            f"color: {COLOR_PRIMARY}; font-family: {FONT_MONO}; font-size: 10px; "
+            f"font-weight: 700; letter-spacing: 1.6px;"
+        )
+        hdr.addWidget(name_label)
 
-        time_str = timestamp or datetime.datetime.now().strftime("%I:%M %p")
+        time_str = timestamp or datetime.datetime.now().strftime("%H:%M:%S")
         meta_label = QLabel(time_str)
-        meta_label.setStyleSheet("color: #64748b; font-size: 10px;")
-        header_layout.addWidget(meta_label)
+        meta_label.setStyleSheet(
+            f"color: {COLOR_TEXT_MUTED}; font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1px;"
+        )
+        hdr.addWidget(meta_label)
+        hdr.addStretch(1)
 
-        header_layout.addStretch(1)
-
-        copy_btn = QPushButton("Copy")
-        copy_btn.setFixedSize(45, 20)
+        copy_btn = QPushButton("COPY")
+        copy_btn.setFixedSize(50, 20)
         copy_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        copy_btn.setStyleSheet("""
-            QPushButton {
-                background: rgba(255, 255, 255, 0.05);
-                color: #94a3b8;
-                border: none;
-                border-radius: 4px;
-                font-size: 10px;
-                padding: 0px;
-            }
-            QPushButton:hover {
-                background: rgba(255, 255, 255, 0.1);
-                color: #ffffff;
-            }
-        """)
+        copy_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {COLOR_TEXT_MUTED}; "
+            f"border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 2px; "
+            f"font-family: {FONT_MONO}; font-size: 9px; padding: 0px; }}"
+            f"QPushButton:hover {{ color: {COLOR_PRIMARY}; border-color: {COLOR_PRIMARY}; }}"
+        )
         copy_btn.clicked.connect(lambda: self._copy_to_clipboard(self._raw_text, copy_btn))
-        header_layout.addWidget(copy_btn)
+        hdr.addWidget(copy_btn)
+        self.bubble_layout.addLayout(hdr)
 
-        self.bubble_layout.addLayout(header_layout)
         self._stream_label = None
-
         if streaming:
             self._stream_label = QLabel()
             self._stream_label.setWordWrap(True)
             self._stream_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            self._stream_label.setStyleSheet("color: #e2e8f0; font-size: 14px; line-height: 1.5;")
+            self._stream_label.setStyleSheet(
+                f"color: {COLOR_TEXT_SECONDARY}; font-family: {FONT_BODY}; font-size: 13px; line-height: 1.5;"
+            )
             self._stream_label.setText(self._raw_text)
             self.bubble_layout.addWidget(self._stream_label)
         else:
             self._render_content(self.bubble_layout, self._raw_text)
 
-        layout.addWidget(bubble_container, stretch=1)
-        layout.addStretch(0)
+        layout.addWidget(bubble_container)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
-    def update_streaming_text(self, text: str):
+    def update_streaming_text(self, text: str) -> None:
         self._raw_text = text
         if self._stream_label is not None:
             self._stream_label.setText(html.escape(text).replace("\n", "<br>"))
 
-    def finalize_content(self, text: str):
+    def finalize_content(self, text: str) -> None:
         self._raw_text = text
         if self._stream_label is not None:
             self.bubble_layout.removeWidget(self._stream_label)
@@ -237,11 +222,11 @@ class AiMessageWidget(QWidget):
             self._stream_label = None
         self._render_content(self.bubble_layout, text)
 
-    def _render_content(self, bubble_layout, text):
-        pattern = re.compile(r'```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```')
+    def _render_content(self, bubble_layout: QVBoxLayout, text: str) -> None:
+        pattern = re.compile(r"```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```")
         last_idx = 0
         matches = list(pattern.finditer(text))
-        
+
         if not matches:
             lbl = QLabel()
             lbl.setWordWrap(True)
@@ -261,8 +246,7 @@ class AiMessageWidget(QWidget):
                 bubble_layout.addWidget(lbl)
 
             lang = match.group(1) or "code"
-            code_content = match.group(2)
-            card = CodeCardWidget(code_content, lang)
+            card = CodeCardWidget(match.group(2), lang)
             bubble_layout.addWidget(card)
             last_idx = end
 
@@ -276,220 +260,171 @@ class AiMessageWidget(QWidget):
 
     def _format_markdown_prose(self, text: str) -> str:
         s = html.escape(text)
-        # Bold **text**
-        s = re.sub(r'\*\*([^*]+)\*\*', r'<b style="color: #ffffff;">\1</b>', s)
-        # Italic *text*
-        s = re.sub(r'(?<!\*)\*([^*]+)\*(?!\*)', r'<i style="color: #c4b5fd;">\1</i>', s)
-        # Inline code `code`
+        s = re.sub(r"\*\*([^*]+)\*\*", rf'<b style="color: {COLOR_TEXT_PRIMARY};">\1</b>', s)
+        s = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", rf'<i style="color: {COLOR_PRIMARY};">\1</i>', s)
         s = re.sub(
-            r'`([^`]+)`',
-            r'<code style="background: rgba(56, 189, 248, 0.12); color: #38bdf8; padding: 2px 6px; border-radius: 4px; font-family: Consolas, monospace; font-size: 13px;">\1</code>',
-            s
+            r"`([^`]+)`",
+            rf'<code style="background: rgba(56, 189, 248, 0.12); color: {COLOR_PRIMARY}; '
+            rf'padding: 1px 5px; border-radius: 2px; font-family: JetBrains Mono, Consolas, monospace; font-size: 12px;">\1</code>',
+            s,
         )
-        # Bullet points & numbers
-        lines = s.split('\n')
+        lines = s.split("\n")
         formatted_lines = []
         for line in lines:
             stripped = line.strip()
-            if stripped.startswith('- ') or stripped.startswith('* '):
-                content = stripped[2:]
-                formatted_lines.append(f'<span style="color: #818cf8;">•</span> {content}')
-            elif re.match(r'^\d+\.\s+', stripped):
-                parts = stripped.split('.', 1)
+            if stripped.startswith("- ") or stripped.startswith("* "):
+                formatted_lines.append(f'<span style="color: {COLOR_PRIMARY};">▪</span> {stripped[2:]}')
+            elif re.match(r"^\d+\.\s+", stripped):
+                parts = stripped.split(".", 1)
                 num = parts[0]
                 content = parts[1].strip() if len(parts) > 1 else ""
-                formatted_lines.append(f'<b style="color: #38bdf8;">{num}.</b> {content}')
+                formatted_lines.append(f'<b style="color: {COLOR_PRIMARY};">{num}.</b> {content}')
             else:
                 formatted_lines.append(line)
         joined = "<br>".join(formatted_lines)
-        return f"<div style='color: #e2e8f0; font-size: 14px; line-height: 1.5;'>{joined}</div>"
+        return f"<div style='color: {COLOR_TEXT_SECONDARY}; font-size: 13px; line-height: 1.5;'>{joined}</div>"
 
-    def _copy_to_clipboard(self, text, btn):
-        clipboard = QApplication.clipboard()
-        clipboard.setText(text)
-        btn.setText("Copied!")
-        QTimer.singleShot(1500, lambda: btn.setText("Copy"))
+    def _copy_to_clipboard(self, text: str, btn: QPushButton) -> None:
+        QApplication.clipboard().setText(text)
+        btn.setText("COPIED")
+        QTimer.singleShot(1400, btn, lambda b=btn: b.setText("COPY"))
+
 
 class SystemNoticeWidget(QWidget):
-    def __init__(self, text, icon="ℹ️", parent=None):
+    """Subtle mono telemetry notice chip inside dialogue stream."""
+
+    def __init__(self, text: str, icon: str = "▪", parent=None) -> None:
         super().__init__(parent)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 4, 10, 4)
-        
-        layout.addStretch(1)
+        layout.setContentsMargins(4, 2, 4, 2)
+
         pill = QLabel(f"{icon}  {text}")
-        pill.setStyleSheet("""
-            QLabel {
-                background-color: rgba(255, 255, 255, 0.04);
-                color: #94a3b8;
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 12px;
-                padding: 4px 14px;
-                font-size: 11px;
-                font-weight: 500;
-            }
-        """)
-        layout.addWidget(pill)
-        layout.addStretch(1)
+        pill.setWordWrap(True)
+        pill.setStyleSheet(
+            f"background-color: rgba(255, 255, 255, 0.025); color: {COLOR_TEXT_MUTED}; "
+            f"border: 1px solid rgba(255, 255, 255, 0.06); border-radius: 2px; "
+            f"padding: 4px 10px; font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 0.5px;"
+        )
+        layout.addWidget(pill, stretch=1)
+
 
 class ThinkingWidget(QWidget):
-    def __init__(self, parent=None):
+    """Animated cognitive processing indicator."""
+
+    def __init__(self, parent=None) -> None:
         super().__init__(parent)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 6, 10, 6)
-        layout.setSpacing(10)
-        
-        avatar = QLabel("✦")
-        avatar.setFixedSize(30, 30)
-        avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        avatar.setStyleSheet("""
-            QLabel {
-                background: #1e293b;
-                color: #a78bfa;
-                font-size: 14px;
-                border-radius: 15px;
-                border: 1px solid rgba(167, 139, 250, 0.4);
-            }
-        """)
-        layout.addWidget(avatar)
-        
-        self.status_label = QLabel("Dhatri is thinking...")
-        self.status_label.setStyleSheet("color: #a78bfa; font-size: 13px; font-style: italic;")
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(8)
+
+        dot = QLabel("◈")
+        dot.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 13px;")
+        layout.addWidget(dot)
+
+        self.status_label = QLabel("COGNITIVE_CORE // SYNTHESIZING...")
+        self.status_label.setStyleSheet(
+            f"color: {COLOR_PRIMARY}; font-family: {FONT_MONO}; font-size: 11px; letter-spacing: 1px;"
+        )
         layout.addWidget(self.status_label)
         layout.addStretch(1)
-        
+
         self.dots = 0
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._animate)
-        self.timer.start(400)
+        self.timer.start(380)
 
-    def _animate(self):
+    def _animate(self) -> None:
         self.dots = (self.dots + 1) % 4
-        self.status_label.setText("Dhatri is thinking" + "." * self.dots)
+        self.status_label.setText("COGNITIVE_CORE // SYNTHESIZING" + "." * self.dots)
 
-class WelcomeHeroWidget(QWidget):
-    suggestion_selected = pyqtSignal(str)
+    def stop_timer(self) -> None:
+        self.timer.stop()
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(30, 40, 30, 20)
-        layout.setSpacing(16)
-        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        
-        # Glowing Emblem
-        icon_label = QLabel("✦")
-        icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon_label.setStyleSheet("""
-            font-size: 48px;
-            color: #38bdf8;
-            padding: 4px;
-        """)
-        layout.addWidget(icon_label)
-        
-        title_label = QLabel("Project Dhatri")
-        title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title_label.setStyleSheet("""
-            font-size: 26px;
-            font-weight: 800;
-            color: #ffffff;
-            letter-spacing: 2px;
-        """)
-        layout.addWidget(title_label)
-        
-        desc_label = QLabel("Offline Multi-Modal AI Assistant • Vision • Speech • Voice")
-        desc_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        desc_label.setStyleSheet("font-size: 13px; color: #94a3b8; font-weight: 400;")
-        layout.addWidget(desc_label)
-        
-        # Capability badges row
-        badge_layout = QHBoxLayout()
-        badge_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge_layout.setSpacing(10)
-        
-        badges = [
-            ("👁️ Vision HUD", "YOLOv11s"),
-            ("🎙️ Wake Word", "'Dhatri'"),
-            ("🔊 Cloned TTS", "MeloTTS"),
-            ("🔒 100% Offline", "Zero Cloud")
-        ]
-        for title, sub in badges:
-            b = QLabel(f"<b>{title}</b> · <span style='color: #64748b;'>{sub}</span>")
-            b.setStyleSheet("""
-                background: rgba(255, 255, 255, 0.04);
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 8px;
-                padding: 6px 10px;
-                font-size: 11px;
-                color: #e2e8f0;
-            """)
-            badge_layout.addWidget(b)
-            
-        layout.addLayout(badge_layout)
-        layout.addSpacing(16)
-        
-        # Prompt Suggestions Title
-        sug_title = QLabel("Try saying or clicking:")
-        sug_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        sug_title.setStyleSheet("font-size: 12px; color: #64748b; font-weight: 600; text-transform: uppercase; letter-spacing: 1px;")
-        layout.addWidget(sug_title)
-        
-        # Suggestion chips grid
-        chip_layout = QVBoxLayout()
-        chip_layout.setSpacing(8)
-        
-        chips = [
-            ("What can you see right now?", "👁️"),
-            ("Introduce yourself and your capabilities", "⚡"),
-            ("Who created you and how does your voice work?", "🔊"),
-            ("System diagnostics and device status", "📊")
-        ]
-        
-        for text, icon in chips:
-            chip = SuggestionChip(text, icon)
-            chip.clicked.connect(lambda _, t=text: self.suggestion_selected.emit(t))
-            chip_layout.addWidget(chip)
-            
-        layout.addLayout(chip_layout)
 
-class ChatView(QWidget):
+class ChatView(HudGlassFrame):
+    """Tall frosted-glass Dialogue Stream column for Screen 2."""
+
     suggestion_clicked = pyqtSignal(str)
+    rescan_clicked = pyqtSignal()
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent=None) -> None:
+        super().__init__(corner_color=COLOR_PRIMARY, corner_alpha=180, corner_size=9, bg_alpha=145, parent=parent)
         self.setObjectName("chatView")
-        
+
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        
+        main_layout.setContentsMargins(16, 14, 16, 14)
+        main_layout.setSpacing(10)
+
+        # Panel Header
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 6)
+        title = QLabel("DIALOGUE STREAM")
+        title.setStyleSheet(
+            f"font-family: {FONT_DISPLAY}; font-size: 13px; font-weight: 600; "
+            f"letter-spacing: 2px; color: {COLOR_TEXT_PRIMARY};"
+        )
+        hdr.addWidget(title)
+        hdr.addStretch(1)
+
+        self.badge_lbl = QLabel("CHROMADB_T2")
+        self.badge_lbl.setStyleSheet(
+            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.5px; color: {COLOR_PRIMARY};"
+        )
+        hdr.addWidget(self.badge_lbl)
+        main_layout.addLayout(hdr)
+
+        top_div = QFrame()
+        top_div.setFixedHeight(1)
+        top_div.setStyleSheet("background: rgba(255, 255, 255, 0.08); border: none;")
+        main_layout.addWidget(top_div)
+
         # Scroll Area
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll_area.setStyleSheet("""
-            QScrollArea {
-                background-color: transparent;
-                border: none;
-            }
-        """)
-        
-        # Container widget inside scroll area
+        self.scroll_area.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
         self.container = QWidget()
         self.container.setStyleSheet("background-color: transparent;")
         self.chat_layout = QVBoxLayout(self.container)
-        self.chat_layout.setContentsMargins(16, 16, 16, 16)
-        self.chat_layout.setSpacing(12)
-        
-        # Welcome Hero
-        self.welcome_hero = WelcomeHeroWidget()
-        self.welcome_hero.suggestion_selected.connect(self.suggestion_clicked.emit)
-        self.chat_layout.addWidget(self.welcome_hero)
-        
+        self.chat_layout.setContentsMargins(2, 6, 4, 6)
+        self.chat_layout.setSpacing(8)
         self.chat_layout.addStretch(1)
-        
+
         self.scroll_area.setWidget(self.container)
-        main_layout.addWidget(self.scroll_area)
-        
+        main_layout.addWidget(self.scroll_area, stretch=1)
+
+        # Quick follow-up strip at bottom (matches Screen 2)
+        bot_div = QFrame()
+        bot_div.setFixedHeight(1)
+        bot_div.setStyleSheet("background: rgba(255, 255, 255, 0.08); border: none;")
+        main_layout.addWidget(bot_div)
+
+        footer_row = QHBoxLayout()
+        footer_row.setContentsMargins(0, 4, 0, 0)
+        footer_row.setSpacing(8)
+
+        chip1 = QPushButton("+ MEMORY RECALL")
+        chip1.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        chip1.clicked.connect(lambda: self.suggestion_clicked.emit("What do you remember about me and our recent context?"))
+        footer_row.addWidget(chip1)
+
+        chip2 = QPushButton("+ RE-SCAN OPTICS")
+        chip2.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        chip2.clicked.connect(lambda: self.suggestion_clicked.emit("What can you see right now?"))
+        footer_row.addWidget(chip2)
+        footer_row.addStretch(1)
+
+        for btn in (chip1, chip2):
+            btn.setStyleSheet(
+                f"QPushButton {{ background: rgba(255, 255, 255, 0.03); "
+                f"border: 1px solid rgba(255, 255, 255, 0.08); color: {COLOR_TEXT_SECONDARY}; "
+                f"border-radius: 2px; padding: 5px 10px; font-family: {FONT_MONO}; "
+                f"font-size: 10px; letter-spacing: 0.8px; }}"
+                f"QPushButton:hover {{ color: {COLOR_PRIMARY}; border-color: rgba(56, 189, 248, 0.45); }}"
+            )
+        main_layout.addLayout(footer_row)
+
         self.thinking_widget = None
         self.streaming_widget = None
         self._stream_buffer = ""
@@ -497,14 +432,25 @@ class ChatView(QWidget):
         self._stream_flush_timer.setSingleShot(True)
         self._stream_flush_timer.setInterval(45)
         self._stream_flush_timer.timeout.connect(self._flush_stream_buffer)
+        self._scroll_timer_fast = QTimer(self)
+        self._scroll_timer_fast.setSingleShot(True)
+        self._scroll_timer_fast.setInterval(30)
+        self._scroll_timer_fast.timeout.connect(self._do_scroll)
+        self._scroll_timer_late = QTimer(self)
+        self._scroll_timer_late.setSingleShot(True)
+        self._scroll_timer_late.setInterval(110)
+        self._scroll_timer_late.timeout.connect(self._do_scroll)
         self.has_messages = False
+        self._active_user_label = "USER"
 
-    def append_ai_stream_token(self, token: str):
+    def set_active_user_label(self, name: str | None) -> None:
+        cleaned = (name or "").strip()
+        self._active_user_label = cleaned.upper() if cleaned else "USER"
+
+    def append_ai_stream_token(self, token: str) -> None:
         if not token:
             return
-        if not self.has_messages:
-            self.welcome_hero.hide()
-            self.has_messages = True
+        self.has_messages = True
         self.hide_thinking()
 
         if self.streaming_widget is None:
@@ -517,13 +463,13 @@ class ChatView(QWidget):
         if not self._stream_flush_timer.isActive():
             self._stream_flush_timer.start()
 
-    def _flush_stream_buffer(self):
+    def _flush_stream_buffer(self) -> None:
         if self.streaming_widget is not None:
             self.streaming_widget.update_streaming_text(self._stream_buffer)
             sb = self.scroll_area.verticalScrollBar()
             sb.setValue(sb.maximum())
 
-    def finish_ai_stream(self, text: str):
+    def finish_ai_stream(self, text: str) -> None:
         self._stream_flush_timer.stop()
         self.hide_thinking()
         if self.streaming_widget is not None:
@@ -534,7 +480,7 @@ class ChatView(QWidget):
         else:
             self.add_ai_message(text)
 
-    def discard_ai_stream(self):
+    def discard_ai_stream(self) -> None:
         self._stream_flush_timer.stop()
         self._stream_buffer = ""
         if self.streaming_widget is not None:
@@ -542,72 +488,71 @@ class ChatView(QWidget):
             self.streaming_widget.deleteLater()
             self.streaming_widget = None
 
-    def add_user_message(self, text: str):
-        if not self.has_messages:
-            self.welcome_hero.hide()
-            self.has_messages = True
-            
-        w = UserMessageWidget(text)
-        # Insert before stretch
+    def add_user_message(self, text: str) -> None:
+        self.has_messages = True
+        w = UserMessageWidget(text, sender=self._active_user_label)
         idx = max(0, self.chat_layout.count() - 1)
         self.chat_layout.insertWidget(idx, w)
         self._scroll_to_bottom()
 
-    def add_ai_message(self, text: str):
-        if not self.has_messages:
-            self.welcome_hero.hide()
-            self.has_messages = True
-            
+    def add_ai_message(self, text: str) -> None:
+        self.has_messages = True
         self.hide_thinking()
-        
         w = AiMessageWidget(text)
         idx = max(0, self.chat_layout.count() - 1)
         self.chat_layout.insertWidget(idx, w)
         self._scroll_to_bottom()
 
-    def add_system_notice(self, text: str, icon="ℹ️"):
-        if not self.has_messages:
-            self.welcome_hero.hide()
-            self.has_messages = True
-            
+    def add_system_notice(self, text: str, icon: str = "▪") -> None:
+        # Keep system notices subtle; do not force hero->multimodal switch unless messages exist
         w = SystemNoticeWidget(text, icon)
         idx = max(0, self.chat_layout.count() - 1)
         self.chat_layout.insertWidget(idx, w)
         self._scroll_to_bottom()
 
-    def show_thinking(self):
+    def show_thinking(self) -> None:
         if self.thinking_widget is None:
             self.thinking_widget = ThinkingWidget()
             idx = max(0, self.chat_layout.count() - 1)
             self.chat_layout.insertWidget(idx, self.thinking_widget)
             self._scroll_to_bottom()
 
-    def hide_thinking(self):
+    def hide_thinking(self) -> None:
         if self.thinking_widget is not None:
+            self.thinking_widget.stop_timer()
+            self.chat_layout.removeWidget(self.thinking_widget)
+            self.thinking_widget.hide()
             self.thinking_widget.deleteLater()
             self.thinking_widget = None
 
-    def clear_chat(self):
+    def clear_chat(self) -> None:
+        self.stop_timers()
         self.discard_ai_stream()
         self.hide_thinking()
-        # Remove all message widgets but preserve welcome_hero and trailing stretch
         items_to_remove = []
         for i in range(self.chat_layout.count()):
             item = self.chat_layout.itemAt(i)
             widget = item.widget() if item else None
-            if widget and widget != self.welcome_hero:
+            if widget is not None:
                 items_to_remove.append(widget)
         for widget in items_to_remove:
             self.chat_layout.removeWidget(widget)
             widget.deleteLater()
-        self.welcome_hero.show()
         self.has_messages = False
 
-    def _scroll_to_bottom(self):
-        # Use two-stage scroll: immediate attempt + delayed attempt for layout-heavy messages
-        def _do_scroll():
-            self.scroll_area.verticalScrollBar().setValue(
-                self.scroll_area.verticalScrollBar().maximum()
-            )
-        QTimer.singleShot(30, _do_scroll)
-        QTimer.singleShot(120, _do_scroll)
+    def stop_timers(self) -> None:
+        """Stop child stream/scroll/thinking timers cleanly on close or clear."""
+        self._stream_flush_timer.stop()
+        self._scroll_timer_fast.stop()
+        self._scroll_timer_late.stop()
+        if self.thinking_widget is not None:
+            self.thinking_widget.stop_timer()
+
+    def _do_scroll(self) -> None:
+        sb = self.scroll_area.verticalScrollBar()
+        if sb is not None:
+            sb.setValue(sb.maximum())
+
+    def _scroll_to_bottom(self) -> None:
+        self._scroll_timer_fast.start()
+        self._scroll_timer_late.start()

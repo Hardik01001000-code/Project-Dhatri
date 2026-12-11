@@ -1,51 +1,59 @@
-from PyQt6.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QSystemTrayIcon, QMenu, QStyle
-)
-from PyQt6.QtCore import pyqtSlot, QTimer
-from PyQt6.QtGui import QKeySequence, QShortcut, QAction
+"""Main Desktop Orchestrator for Project Dhatri CyberLife FUI."""
 
-from gui.styles import DARK_THEME_QSS
+from __future__ import annotations
+
+import sys
+
+from PyQt6.QtCore import QTimer, pyqtSlot
+from PyQt6.QtGui import QAction, QKeySequence, QShortcut
+from PyQt6.QtWidgets import (
+    QMainWindow,
+    QMenu,
+    QStackedWidget,
+    QStyle,
+    QSystemTrayIcon,
+    QVBoxLayout,
+)
+
+from config_manager import config
+from gui.components.core_hud_view import CoreHudView
+from gui.components.diagnostics_dialog import DiagnosticsView
+from gui.components.face_enrollment_dialog import FaceEnrollmentDialog, BiometricMatrixView
+from gui.components.fui_widgets import FuiCanvasWidget
 from gui.components.header_bar import HeaderBar
-from gui.components.chat_view import ChatView
 from gui.components.input_bar import InputBar
-from gui.components.vision_panel import VisionPanel
-from gui.components.diagnostics_dialog import DiagnosticsDialog
 from gui.components.settings_dialog import SettingsDialog
 from gui.components.visualizer_overlay import VisualizerOverlay
+from gui.styles import COLOR_PRIMARY, COLOR_SURFACE, COLOR_TEXT_PRIMARY, DARK_THEME_QSS
+from gui.telemetry import collect_hardware_telemetry
+from gui.threads.brain_thread import BrainThread
 from gui.threads.listen_thread import ListenThread
 from gui.threads.speak_thread import SpeakThread
 from gui.threads.video_thread import VideoThread
-from gui.threads.brain_thread import BrainThread
 from gui.vision_window import VisionWindow
-from config_manager import config
+
 
 class MainWindow(QMainWindow):
+    """CyberLife FUI Desktop Interface for Project Dhatri.
+
+    Orchestrates all 4 Stitch FUI views:
+      - Screen 1: Hero Tactical Core (Chibi Dhatri + Memory + Subsystems + RTX Telemetry)
+      - Screen 2: Multimodal Tactical HUD (Dialogue Stream + Chibi Subtitle Core + Live Optics)
+      - Screen 3: Biocomponent Diagnostics Bay (Wireframe Schematic + Edge Mesh Telemetry)
+      - Screen 4: Biometric Identity Matrix (SCRFD 5-Point Scanner + Identity Roster)
     """
-    Upgraded, modern, cyber-minimalist desktop interface for Project Dhatri.
-    Features:
-      - Reactive AI Orb & Header status indicators
-      - Acoustic echo mitigation (mic gating while AI is speaking)
-      - Instant voice speech interruption (Escape key & wake-word barge-in)
-      - Integrated collapsible Camera HUD & detachable Vision Window
-      - Modern chat bubbles with suggestion chips & markdown typography
-      - Floating capsule input bar with Enter-to-send and hands-free voice mode
-      - Preferences & Device Configuration modal (Ctrl+,)
-      - System Tray background companion integration
-      - Non-blocking LLM inference via BrainThread with sentence-pipelined TTS
-    """
-    def __init__(self):
+
+    def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Project Dhatri — Multi-Modal Offline AI")
-        self.resize(1180, 820)
-        self.setMinimumSize(850, 600)
+        self.setWindowTitle("Project Dhatri — CyberLife Neural Interface")
+        self.resize(1320, 860)
+        self.setMinimumSize(980, 660)
         self._is_force_quitting = False
 
-        # Apply dark theme design system
         self.setStyleSheet(DARK_THEME_QSS)
 
-        # Central Root Container
-        self.central_widget = QWidget()
+        # Central Obsidian Dot/Grid FUI Canvas
+        self.central_widget = FuiCanvasWidget()
         self.central_widget.setObjectName("centralWidget")
         self.setCentralWidget(self.central_widget)
 
@@ -53,58 +61,61 @@ class MainWindow(QMainWindow):
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
 
-        # 1. Sleek Navigation & Header Bar
+        # 1. Ultra-Slim 44px Transparent Header
         self.header_bar = HeaderBar()
+        self.header_bar.set_offline_mode(bool(config.get("brain", "offline_mode", False)))
         self.header_bar.vision_toggled.connect(self.toggle_vision)
         self.header_bar.listen_toggled.connect(self.toggle_listen)
         self.header_bar.mute_toggled.connect(self.toggle_mute)
         self.header_bar.clear_chat_clicked.connect(self.handle_clear_chat)
-        self.header_bar.diagnostics_clicked.connect(self.show_diagnostics)
+        self.header_bar.diagnostics_clicked.connect(self._on_header_diagnostics_clicked)
         self.header_bar.settings_clicked.connect(self.show_settings)
+        self.header_bar.core_clicked.connect(self.show_core)
         root_layout.addWidget(self.header_bar)
 
-        # 2. Main Content Splitter / Workspace (Chat + Integrated Vision)
-        self.content_container = QWidget()
-        content_layout = QHBoxLayout(self.content_container)
-        content_layout.setContentsMargins(16, 12, 16, 8)
-        content_layout.setSpacing(14)
+        # 2. Multi-Screen FUI Stack (Core/Multimodal -> Diagnostics -> Biometric Matrix)
+        self.workspace_stack = QStackedWidget()
 
-        # Left Column: Chat Area
-        self.chat_view = ChatView()
+        self.core_hud = CoreHudView()
+        self.chat_view = self.core_hud.chat_view
+        self.vision_panel = self.core_hud.vision_panel
         self.chat_view.suggestion_clicked.connect(self.handle_suggestion_clicked)
-        content_layout.addWidget(self.chat_view, stretch=1)
-
-        # Right Column: Integrated Vision HUD Panel
-        self.vision_panel = VisionPanel()
+        self.core_hud.directive_triggered.connect(self.handle_user_prompt)
+        self.core_hud.face_matrix_requested.connect(self.show_face_enrollment)
+        self.core_hud.activate_vision_requested.connect(self._activate_vision_from_ui)
         self.vision_panel.detach_requested.connect(self.pop_out_vision)
         self.vision_panel.enroll_faces_requested.connect(self.show_face_enrollment)
         self.vision_panel.close_requested.connect(self._on_vision_panel_closed)
-        self.vision_panel.hide()  # Hidden by default
-        content_layout.addWidget(self.vision_panel, stretch=0)
 
-        root_layout.addWidget(self.content_container, stretch=1)
+        self.diagnostics_view = DiagnosticsView(host_window=self)
+        self.diagnostics_view.manage_faces_requested.connect(self.show_face_enrollment)
+        self.diagnostics_view.close_requested.connect(self.show_core)
 
-        # 3. Bottom Capsule Input Bar
+        self.biometric_view = BiometricMatrixView(auto_init=False)
+        self.biometric_view.faces_updated.connect(self._on_faces_updated)
+
+        self.workspace_stack.addWidget(self.core_hud)          # 0: Screen 1 & 2
+        self.workspace_stack.addWidget(self.diagnostics_view)  # 1: Screen 3
+        self.workspace_stack.addWidget(self.biometric_view)    # 2: Screen 4
+        root_layout.addWidget(self.workspace_stack, stretch=1)
+
+        # 3. Floating Smoked-Glass Capsule Command Dock
         self.input_bar = InputBar()
         self.input_bar.send_requested.connect(self.handle_user_prompt)
-        
-        # Sync Auto-Send state from config
+        self.input_bar.interrupt_requested.connect(self.handle_interrupt)
+        self.input_bar.mic_toggle_requested.connect(lambda: self.header_bar.listen_btn.toggle())
         if not config.get("general", "auto_send", True):
             self.input_bar.auto_send_btn.setChecked(False)
-
         root_layout.addWidget(self.input_bar)
 
-        # 4. Subtle Ambient Visualizer Overlay (draws non-intrusive sound ripples)
+        # Subtle legacy visualizer handle retained cleanly hidden (centerpiece handles live waveform)
         self.visualizer = VisualizerOverlay(self.chat_view)
         self.visualizer.hide()
 
-        # Keyboard Shortcuts
         self._setup_shortcuts()
-
-        # System Tray Integration
         self._setup_tray_icon()
 
-        # Subsystems & Background Threads
+        # Subsystem State
         self.vision_window = None
         self.video_thread = None
         self._active_vision_cam = config.get("vision", "camera_index", 0)
@@ -112,69 +123,79 @@ class MainWindow(QMainWindow):
         self.listen_thread = None
         self.current_listen_state = "WAKEWORD"
         self._active_brain_req_id = 0
+        self._brain_busy = False
+        self._barge_in_enabled = bool(config.get("audio", "barge_in_enabled", False))
+        self._last_faces_sig: list[tuple[str, int]] | None = None
 
-        # Initialize and launch Brain Thread (non-blocking LLM inference)
+        self._echo_unmute_timer = QTimer(self)
+        self._echo_unmute_timer.setSingleShot(True)
+        self._echo_unmute_timer.setInterval(600)
+        self._echo_unmute_timer.timeout.connect(self._safe_unmute)
+
+        # Background Threads
         self.brain_thread = BrainThread()
         self.brain_thread.request_token.connect(self._on_brain_token)
         self.brain_thread.request_sentence.connect(self._on_brain_sentence)
         self.brain_thread.request_complete.connect(self._on_brain_response_complete)
         self.brain_thread.request_cancelled.connect(self._on_brain_cancelled)
         self.brain_thread.request_error.connect(self._on_brain_error)
+        if hasattr(self.brain_thread, "reminder_due"):
+            self.brain_thread.reminder_due.connect(self._on_brain_reminder_due)
         self.brain_thread.start()
 
-        # Initialize and launch Speak Thread
         self.speak_thread = SpeakThread()
         self.speak_thread.speaking_started.connect(self._on_speaking_started)
         self.speak_thread.speaking_finished.connect(self._on_speaking_finished)
+        self.speak_thread.speaking_rms.connect(self._on_speaking_rms)
         self.speak_thread.start()
         if self.speak_thread.is_muted:
             self.header_bar.set_mute_checked(True)
 
-        # Start listening by default (hands-free wake word armed)
         self.start_listen()
 
-    def _setup_shortcuts(self):
-        # Ctrl+Shift+V: Toggle Vision (Ctrl+V reserved for system clipboard paste)
+        # Live Telemetry Poller (1.5s)
+        self._telemetry_timer = QTimer(self)
+        self._telemetry_timer.setInterval(1500)
+        self._telemetry_timer.timeout.connect(self._refresh_live_telemetry)
+        self._telemetry_timer.start()
+        self._initial_telemetry_timer = QTimer(self)
+        self._initial_telemetry_timer.setSingleShot(True)
+        self._initial_telemetry_timer.setInterval(250)
+        self._initial_telemetry_timer.timeout.connect(self._refresh_live_telemetry)
+        self._initial_telemetry_timer.start()
+
+    def _setup_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+Shift+V"), self, activated=lambda: self.header_bar.vision_btn.toggle())
-        # Ctrl+Space: Toggle Microphone / Wake Word Listening
         QShortcut(QKeySequence("Ctrl+Space"), self, activated=lambda: self.header_bar.listen_btn.toggle())
-        # Ctrl+M: Toggle Mute
         QShortcut(QKeySequence("Ctrl+M"), self, activated=lambda: self.header_bar.mute_btn.toggle())
-        # Ctrl+L: Clear Chat
         QShortcut(QKeySequence("Ctrl+L"), self, activated=self.handle_clear_chat)
-        # Ctrl+, : Preferences / Settings
         QShortcut(QKeySequence("Ctrl+,"), self, activated=self.show_settings)
-        # Escape: Instant Speech Interruption
-        QShortcut(QKeySequence("Escape"), self, activated=self.handle_interrupt)
-        # F1 or Ctrl+I: Diagnostics
+        QShortcut(QKeySequence("Escape"), self, activated=self._handle_escape_shortcut)
         QShortcut(QKeySequence("F1"), self, activated=self.show_diagnostics)
         QShortcut(QKeySequence("Ctrl+I"), self, activated=self.show_diagnostics)
 
-    def _setup_tray_icon(self):
-        """Initializes the Windows notification area system tray icon and context menu."""
+    def _handle_escape_shortcut(self) -> None:
+        if self._is_ai_busy():
+            self.handle_interrupt()
+            return
+        if self.workspace_stack.currentIndex() != 0:
+            self.show_core()
+        else:
+            self.handle_interrupt()
+
+    def _setup_tray_icon(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable():
             self.tray_icon = None
             return
 
         self.tray_icon = QSystemTrayIcon(self)
         tray_menu = QMenu()
-        tray_menu.setStyleSheet("""
-            QMenu {
-                background-color: #0f172a;
-                color: #e2e8f0;
-                border: 1px solid rgba(255, 255, 255, 0.12);
-                border-radius: 8px;
-                padding: 6px;
-            }
-            QMenu::item {
-                padding: 6px 20px;
-                border-radius: 4px;
-            }
-            QMenu::item:selected {
-                background-color: #4f46e5;
-                color: #ffffff;
-            }
-        """)
+        tray_menu.setStyleSheet(
+            f"QMenu {{ background-color: {COLOR_SURFACE}; color: {COLOR_TEXT_PRIMARY}; "
+            f"border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 2px; padding: 6px; }}"
+            f"QMenu::item {{ padding: 6px 20px; }}"
+            f"QMenu::item:selected {{ background-color: rgba(56, 189, 248, 0.22); color: {COLOR_PRIMARY}; }}"
+        )
 
         show_action = QAction("Open Dhatri", self)
         show_action.triggered.connect(self._restore_from_tray)
@@ -188,11 +209,11 @@ class MainWindow(QMainWindow):
         settings_action.triggered.connect(self.show_settings)
         tray_menu.addAction(settings_action)
 
-        faces_action = QAction("Enroll / Manage Faces...", self)
+        faces_action = QAction("Biometric Faces...", self)
         faces_action.triggered.connect(self.show_face_enrollment)
         tray_menu.addAction(faces_action)
 
-        diag_action = QAction("Diagnostics...", self)
+        diag_action = QAction("Biocomponent Diagnostics...", self)
         diag_action.triggered.connect(self.show_diagnostics)
         tray_menu.addAction(diag_action)
 
@@ -205,45 +226,156 @@ class MainWindow(QMainWindow):
         self.tray_icon.setContextMenu(tray_menu)
         self.tray_icon.activated.connect(self._on_tray_activated)
 
-        # Standard icon fallback if window icon is unset
         app_icon = self.windowIcon()
         if app_icon.isNull():
             app_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
         self.tray_icon.setIcon(app_icon)
-        self.tray_icon.setToolTip("Project Dhatri — Multi-Modal Offline AI")
+        self.tray_icon.setToolTip("Project Dhatri — CyberLife Neural Interface")
         self.tray_icon.show()
 
-    def _on_tray_activated(self, reason):
+    def _on_tray_activated(self, reason) -> None:
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
             self._restore_from_tray()
 
-    def _restore_from_tray(self):
+    def _restore_from_tray(self) -> None:
         self.showNormal()
         self.activateWindow()
         self.raise_()
 
-    def _force_quit(self):
+    def _force_quit(self) -> None:
         self._is_force_quitting = True
         self.close()
 
-    def resizeEvent(self, event):
+    def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if self.visualizer:
             self.visualizer.setGeometry(self.chat_view.rect())
 
-    def _on_vision_panel_closed(self):
-        """Handle vision panel close button — stops camera and unchecks header toggle."""
+    def _sync_workspace_mode(self) -> None:
+        vision_on = bool(self.header_bar.vision_btn.isChecked())
+        multimodal = self.core_hud.sync_mode(self.chat_view.has_messages, vision_on)
+        idx = self.workspace_stack.currentIndex()
+        page_key = "core" if idx == 0 else ("diagnostics" if idx == 1 else "faces")
+        self.header_bar.set_page_context(page_key, multimodal_active=multimodal)
+
+    def _refresh_live_telemetry(self) -> None:
+        idx = self.workspace_stack.currentIndex()
+        if idx == 2:
+            return
+        if idx == 1:
+            self.diagnostics_view.refresh_diagnostics()
+            return
+
+        hw = collect_hardware_telemetry()
+        b_diag = {}
+        if getattr(self, "brain_thread", None) and hasattr(self.brain_thread, "get_diagnostics"):
+            try:
+                b_diag = self.brain_thread.get_diagnostics() or {}
+            except Exception:
+                b_diag = {}
+
+        s_diag = {}
+        if getattr(self, "speak_thread", None) and hasattr(self.speak_thread, "get_diagnostics"):
+            try:
+                s_diag = self.speak_thread.get_diagnostics() or {}
+            except Exception:
+                s_diag = {}
+
+        l_diag = getattr(self.listen_thread, "latest_diagnostics", {}) or {} if self.listen_thread else {}
+
+        v_diag = {}
+        v_broadcast = {}
+        vms = sys.modules.get("vision_microservice.main_vision_service")
+        if vms is not None:
+            try:
+                v_diag = vms.get_vision_diagnostics() or {}
+                v_broadcast = vms.get_latest_broadcast_data() or {}
+            except Exception:
+                pass
+
+        self.core_hud.update_telemetry(
+            hw=hw,
+            brain_diag=b_diag,
+            listen_diag=l_diag,
+            speak_diag=s_diag,
+            vision_diag=v_diag,
+            vision_broadcast=v_broadcast,
+            listen_state=self.current_listen_state,
+            ai_busy=self._is_ai_busy(),
+        )
+
+    # --- Page Navigation (Core / Diagnostics / Biometric Matrix) ---
+    def show_core(self) -> None:
+        if self.workspace_stack.currentIndex() == 2:
+            self.biometric_view.stop_preview()
+        self.workspace_stack.setCurrentIndex(0)
+        self.input_bar.show()
+        self._sync_workspace_mode()
+        self._refresh_live_telemetry()
+
+    def _on_header_diagnostics_clicked(self) -> None:
+        if self.workspace_stack.currentIndex() == 1:
+            self.show_core()
+        else:
+            self.show_diagnostics()
+
+    def show_diagnostics(self) -> None:
+        if self.workspace_stack.currentIndex() == 2:
+            self.biometric_view.stop_preview()
+        self.workspace_stack.setCurrentIndex(1)
+        self.input_bar.hide()
+        self._sync_workspace_mode()
+        self.diagnostics_view.refresh_diagnostics()
+
+    def show_face_enrollment(self) -> None:
+        from vision_microservice import main_vision_service as vms
+
+        if vms._face_engine is not None:
+            before = vms.list_enrolled_people()
+            self._last_faces_sig = [(p["name"], p["count"]) for p in before]
+        else:
+            self._last_faces_sig = None
+
+        self.workspace_stack.setCurrentIndex(2)
+        self.input_bar.hide()
+        self.biometric_view.refresh_all_data()
+        if vms.is_vision_active():
+            self.biometric_view.start_preview()
+        self._sync_workspace_mode()
+
+    @pyqtSlot(int, int)
+    def _on_faces_updated(self, people_cnt: int, templates_cnt: int) -> None:
+        try:
+            from vision_microservice import main_vision_service as vms
+
+            after = vms.list_enrolled_people()
+            after_sig = [(p["name"], p["count"]) for p in after]
+            if self._last_faces_sig is not None and after_sig != self._last_faces_sig:
+                self._last_faces_sig = after_sig
+                self.chat_view.add_system_notice(
+                    f"Biometric profiles updated: {people_cnt} "
+                    f"{'subject' if people_cnt == 1 else 'subjects'} ({templates_cnt} embeddings)",
+                    "◈",
+                )
+        except Exception:
+            pass
+
+    # --- Vision Microservice Controls ---
+    def _activate_vision_from_ui(self) -> None:
+        if not self.header_bar.vision_btn.isChecked():
+            self.header_bar.vision_btn.setChecked(True)
+
+    def _on_vision_panel_closed(self) -> None:
         self.header_bar.set_vision_checked(False)
         self.stop_vision()
 
-    # --- Vision Microservice Controls ---
-    def toggle_vision(self, checked: bool):
+    def toggle_vision(self, checked: bool) -> None:
         if checked:
             self.start_vision()
         else:
             self.stop_vision()
 
-    def start_vision(self):
+    def start_vision(self) -> None:
         self._active_vision_cam = config.get("vision", "camera_index", 0)
         self._active_vision_model = config.get("vision", "yolo_model", "yoloe-26m-seg.pt")
         if self.vision_panel and hasattr(self.vision_panel, "refresh_model_tag"):
@@ -257,23 +389,21 @@ class MainWindow(QMainWindow):
 
         if self.vision_window and self.vision_window.isVisible():
             self.vision_window.show()
-        else:
-            self.vision_panel.show()
+        self._sync_workspace_mode()
 
         mode_label = (
             "YOLOE-26 Open-Vocab + ArcFace"
             if "yoloe" in str(self._active_vision_model).lower()
             else "YOLO26 + ArcFace"
         )
-        self.chat_view.add_system_notice(f"Vision Camera Stream Active ({mode_label})", "👁️")
+        self.chat_view.add_system_notice(f"Optic stream engaged ({mode_label})", "◈")
 
     @pyqtSlot(str)
-    def _on_vision_error(self, message: str):
-        self.chat_view.add_system_notice(f"Vision: {message}", "⚠️")
+    def _on_vision_error(self, message: str) -> None:
+        self.chat_view.add_system_notice(f"Vision: {message}", "!")
 
-    def stop_vision(self):
+    def stop_vision(self) -> None:
         if self.vision_panel:
-            self.vision_panel.hide()
             self.vision_panel.set_offline_state()
 
         if self.vision_window:
@@ -291,41 +421,39 @@ class MainWindow(QMainWindow):
                 self.video_thread.stop()
             self.video_thread = None
 
-    def pop_out_vision(self):
+        self._sync_workspace_mode()
+
+    def pop_out_vision(self) -> None:
         if self.video_thread:
             try:
                 self.video_thread.change_pixmap_signal.disconnect(self.vision_panel.update_image)
             except Exception:
                 pass
-        self.vision_panel.hide()
         if not self.vision_window:
             self.vision_window = VisionWindow(thread=self.video_thread)
             self.vision_window.window_closed.connect(self._on_vision_window_closed)
         self.vision_window.show()
 
-    def _on_vision_window_closed(self):
+    def _on_vision_window_closed(self) -> None:
         self.vision_window = None
-        if self.header_bar.vision_btn.isChecked():
-            self.vision_panel.show()
-            if self.video_thread:
-                try:
-                    self.video_thread.change_pixmap_signal.disconnect(self.vision_panel.update_image)
-                except Exception:
-                    pass
-                self.video_thread.change_pixmap_signal.connect(self.vision_panel.update_image)
+        if self.header_bar.vision_btn.isChecked() and self.video_thread:
+            try:
+                self.video_thread.change_pixmap_signal.disconnect(self.vision_panel.update_image)
+            except Exception:
+                pass
+            self.video_thread.change_pixmap_signal.connect(self.vision_panel.update_image)
 
     # --- Listening Microservice Controls ---
-    def toggle_listen(self, checked: bool):
+    def toggle_listen(self, checked: bool) -> None:
         if checked:
             self.start_listen()
-            self.chat_view.add_system_notice("Microphone armed for wake word 'Dhatri'", "🎙️")
+            self.chat_view.add_system_notice("Microphone armed for wake word 'Dhatri'", "◈")
         else:
             self.stop_listen()
-            self.chat_view.add_system_notice("Microphone listening stopped", "🔇")
+            self.chat_view.add_system_notice("Microphone listening paused", "◌")
 
-    def start_listen(self):
-        self.visualizer.show()
-        self.visualizer.setGeometry(self.chat_view.rect())
+    def start_listen(self) -> None:
+        self._barge_in_enabled = bool(config.get("audio", "barge_in_enabled", False))
         self.listen_thread = ListenThread()
         self.listen_thread.state_signal.connect(self.handle_listen_state)
         self.listen_thread.rms_signal.connect(self.handle_listen_rms)
@@ -334,61 +462,84 @@ class MainWindow(QMainWindow):
         self.listen_thread.warn_signal.connect(self._on_listen_warn)
         self.listen_thread.missed_signal.connect(self._on_listen_missed)
         self.listen_thread.start()
+        self._sync_echo_mute()
 
-    def stop_listen(self):
-        self.visualizer.hide()
+    def stop_listen(self) -> None:
+        self._echo_unmute_timer.stop()
         self.current_listen_state = "STANDBY"
+        self.header_bar.set_echo_gated(False)
         self.header_bar.update_state("STANDBY")
         self.input_bar.update_audio_state("STANDBY")
+        self.core_hud.update_ai_state("STANDBY")
         if self.listen_thread and self.listen_thread.isRunning():
             self.listen_thread.stop()
             self.listen_thread = None
 
     @pyqtSlot(str)
-    def handle_listen_state(self, state: str):
+    def handle_listen_state(self, state: str) -> None:
         self.current_listen_state = state
-        self.header_bar.update_state(state)
         self.input_bar.update_audio_state(state)
-        self.visualizer.update_state(state)
+        upper_state = state.upper()
 
-        if state.upper() == "RECORDING":
-            # Wake-word barge-in: If user speaks wake-word while AI is talking/thinking, stop immediately
-            if self.speak_thread and self.speak_thread.is_speaking:
-                self.speak_thread.interrupt()
-                self.chat_view.add_system_notice("Wake word detected! Speech stopped.", "⏹️")
-            if self.brain_thread:
-                self._active_brain_req_id = self.brain_thread.cancel_current() + 1
-                if self.chat_view.streaming_widget is not None:
-                    self.chat_view.finish_ai_stream(self.chat_view._stream_buffer)
-                else:
-                    self.chat_view.hide_thinking()
+        if upper_state == "RECORDING":
+            if not self._barge_in_enabled and self._is_ai_busy():
+                self._sync_echo_mute()
+                return
 
-            self.chat_view.add_system_notice("Wake word recognized! Listening to speech...", "🔴")
-        elif state.upper() == "PROCESSING":
+            if self._barge_in_enabled:
+                if self.speak_thread:
+                    was_speaking = self.speak_thread.is_speaking
+                    self.speak_thread.interrupt()
+                    if was_speaking:
+                        self.chat_view.add_system_notice("Wake word detected! Speech stopped.", "■")
+                if self.brain_thread and self._brain_busy:
+                    self._active_brain_req_id = self.brain_thread.cancel_current() + 1
+                    self._brain_busy = False
+                    if self.chat_view.streaming_widget is not None:
+                        self.chat_view.finish_ai_stream(self.chat_view._stream_buffer)
+                    else:
+                        self.chat_view.hide_thinking()
+
+            self.header_bar.update_state(state)
+            self.core_hud.update_ai_state(state)
+            self.input_bar.set_ai_busy(self._is_ai_busy())
+            self.chat_view.add_system_notice("Wake word recognized — capturing speech...", "◉")
+            return
+
+        if upper_state == "PROCESSING":
+            self.header_bar.update_state(state)
+            self.core_hud.update_ai_state(state)
             self.chat_view.show_thinking()
-        elif state.upper() in ["WAKEWORD", "STANDBY", "RECOVERING", "MIC_ERROR"]:
-            self.chat_view.hide_thinking()
+        elif upper_state in ("WAKEWORD", "STANDBY", "RECOVERING", "MIC_ERROR"):
+            if not self._is_ai_busy():
+                self.header_bar.update_state(state)
+                self.core_hud.update_ai_state(state)
+                self.chat_view.hide_thinking()
+        else:
+            self.header_bar.update_state(state)
+            self.core_hud.update_ai_state(state)
 
     @pyqtSlot(str)
-    def _on_listen_error(self, message: str):
+    def _on_listen_error(self, message: str) -> None:
         self.chat_view.hide_thinking()
-        self.chat_view.add_system_notice(f"Microphone: {message}", "⚠️")
+        self.chat_view.add_system_notice(f"Microphone: {message}", "!")
+        self.core_hud.update_ai_state("MIC_ERROR", message)
 
     @pyqtSlot(str)
-    def _on_listen_warn(self, message: str):
-        self.chat_view.add_system_notice(message, "🎙️")
+    def _on_listen_warn(self, message: str) -> None:
+        self.chat_view.add_system_notice(message, "◈")
 
     @pyqtSlot()
-    def _on_listen_missed(self):
-        self.chat_view.add_system_notice("I didn't catch that — could you try again?", "🤔")
+    def _on_listen_missed(self) -> None:
+        self.chat_view.add_system_notice("Didn't catch that — try speaking again.", "◌")
 
     @pyqtSlot(float)
-    def handle_listen_rms(self, rms: float):
+    def handle_listen_rms(self, rms: float) -> None:
         self.header_bar.update_rms(rms)
-        self.visualizer.update_rms(rms)
+        self.core_hud.update_rms(rms)
 
     @pyqtSlot(str)
-    def handle_transcription(self, text: str):
+    def handle_transcription(self, text: str) -> None:
         self.chat_view.hide_thinking()
         text = text.strip()
         if not text:
@@ -400,185 +551,245 @@ class MainWindow(QMainWindow):
             self.input_bar.set_input_text(text)
 
     # --- Speech Synthesis & Acoustic Echo Mitigation ---
-    def toggle_mute(self, checked: bool):
-        self.speak_thread.set_muted(checked)
-        if checked:
-            self.chat_view.add_system_notice("Voice synthesis muted", "🔇")
-        else:
-            self.chat_view.add_system_notice("Voice synthesis enabled", "🔊")
+    def _is_speak_active(self) -> bool:
+        if not self.speak_thread or self.speak_thread.is_muted:
+            return False
+        if hasattr(self.speak_thread, "is_active"):
+            return bool(self.speak_thread.is_active())
+        if self.speak_thread.is_speaking:
+            return True
+        player = getattr(self.speak_thread, "player", None)
+        if player is not None and getattr(player, "is_busy", False):
+            return True
+        tq = getattr(self.speak_thread, "text_queue", None)
+        return bool(tq is not None and not tq.empty())
 
-    @pyqtSlot()
-    def _on_speaking_started(self):
-        self.header_bar.update_state("SPEAKING")
-        self.visualizer.update_state("SPEAKING")
-        
-        # Acoustic Echo Mitigation: Mute microphone stream while speaker audio is playing
-        if self.listen_thread:
+    def _is_ai_busy(self) -> bool:
+        return self._brain_busy or self._is_speak_active()
+
+    def _should_echo_mute_mic(self) -> bool:
+        if self._is_speak_active():
+            return True
+        if self._barge_in_enabled:
+            return False
+        tts_unmuted = self.speak_thread is not None and not self.speak_thread.is_muted
+        return self._brain_busy and tts_unmuted
+
+    def _sync_echo_mute(self) -> None:
+        if not self.listen_thread:
+            self._echo_unmute_timer.stop()
+            self.header_bar.set_echo_gated(False)
+            return
+        if self._should_echo_mute_mic():
+            self._echo_unmute_timer.stop()
             self.listen_thread.set_echo_mute(True)
+            self.header_bar.set_echo_gated(True)
+        elif self.listen_thread.mute_event.is_set() and not self._echo_unmute_timer.isActive():
+            self._echo_unmute_timer.start()
+
+    def _safe_unmute(self) -> None:
+        if self.listen_thread and not self._should_echo_mute_mic():
+            self.listen_thread.set_echo_mute(False)
+            self.header_bar.set_echo_gated(False)
+
+    def toggle_mute(self, checked: bool) -> None:
+        self.speak_thread.set_muted(checked)
+        self._sync_echo_mute()
+        self.chat_view.add_system_notice(
+            "Voice synthesis muted" if checked else "Voice synthesis enabled",
+            "◌" if checked else "◈",
+        )
 
     @pyqtSlot()
-    def _on_speaking_finished(self):
-        self.header_bar.update_state(self.current_listen_state)
-        self.visualizer.update_state(self.current_listen_state)
+    def _on_speaking_started(self) -> None:
+        self.header_bar.update_state("SPEAKING")
+        self.input_bar.update_audio_state("SPEAKING")
+        self.input_bar.set_ai_busy(True)
+        self.core_hud.update_ai_state("SPEAKING")
+        self._sync_echo_mute()
 
-        # Re-arm microphone after a 250ms delay to let laptop room reverb/echo fully dissipate
-        # Only unmute if Dhatri is NOT still speaking (pipelined TTS race condition guard)
-        def _safe_unmute():
-            if self.listen_thread and not (self.speak_thread and self.speak_thread.is_speaking):
-                self.listen_thread.set_echo_mute(False)
-        QTimer.singleShot(250, _safe_unmute)
+    @pyqtSlot(float)
+    def _on_speaking_rms(self, rms: float) -> None:
+        if self.speak_thread and self.speak_thread.is_speaking:
+            self.header_bar.update_rms(rms)
+            self.core_hud.update_rms(rms)
 
-    def handle_interrupt(self):
-        """Immediately interrupts active speech synthesis and LLM streaming when Escape is pressed."""
+    @pyqtSlot()
+    def _on_speaking_finished(self) -> None:
+        if self._brain_busy:
+            self.header_bar.update_state("PROCESSING")
+            self.input_bar.update_audio_state("PROCESSING")
+            self.core_hud.update_ai_state("PROCESSING")
+        elif not self._is_speak_active():
+            self.header_bar.update_state(self.current_listen_state)
+            self.input_bar.update_audio_state(self.current_listen_state)
+            self.input_bar.set_ai_busy(False)
+            self.core_hud.update_ai_state(self.current_listen_state)
+
+        if self.listen_thread and not self._should_echo_mute_mic():
+            self._echo_unmute_timer.start()
+
+    def handle_interrupt(self) -> None:
         interrupted = False
+        self._brain_busy = False
         if self.brain_thread:
             self._active_brain_req_id = self.brain_thread.cancel_current() + 1
-        if self.speak_thread and self.speak_thread.is_speaking:
+        if self.speak_thread:
+            if self._is_speak_active():
+                interrupted = True
             self.speak_thread.interrupt()
-            interrupted = True
         if self.chat_view.streaming_widget is not None:
             self.chat_view.finish_ai_stream(self.chat_view._stream_buffer)
             interrupted = True
         self.chat_view.hide_thinking()
+        self.input_bar.set_ai_busy(False)
+        self._sync_echo_mute()
         if interrupted:
-            self.chat_view.add_system_notice("Response interrupted (Escape)", "⏹️")
+            self.chat_view.add_system_notice("Response interrupted (Escape)", "■")
             self.header_bar.update_state(self.current_listen_state)
-            self.visualizer.update_state(self.current_listen_state)
+            self.input_bar.update_audio_state(self.current_listen_state)
+            self.core_hud.update_ai_state(self.current_listen_state)
 
     # --- Chat & Prompt Processing (Non-Blocking via BrainThread) ---
     @pyqtSlot(str)
-    def handle_suggestion_clicked(self, prompt: str):
+    def handle_suggestion_clicked(self, prompt: str) -> None:
         self.handle_user_prompt(prompt)
 
     @pyqtSlot(str)
-    def handle_user_prompt(self, text: str):
-        """
-        Handle user input — renders the user message and dispatches to BrainThread.
-        The brain processes the prompt in a background thread and emits signals
-        for live tokens, sentences (TTS), and completion.
-        """
+    def handle_user_prompt(self, text: str) -> None:
         text = text.strip()
         if not text:
             return
 
-        # 1. Reset any prior speech interrupt flag for this new turn
+        if self.workspace_stack.currentIndex() != 0:
+            self.show_core()
+
         if self.speak_thread:
             self.speak_thread.reset_interrupt()
+        self._brain_busy = True
+        self._sync_echo_mute()
 
-        # 2. Render User Message
         self.chat_view.add_user_message(text)
         self.chat_view.show_thinking()
-        self.header_bar.update_state("PROCESSING")
+        self._sync_workspace_mode()
 
-        # 3. Dispatch to Brain Thread (non-blocking!)
+        self.header_bar.update_state("PROCESSING")
+        self.input_bar.update_audio_state("PROCESSING")
+        self.input_bar.set_ai_busy(True)
+        self.core_hud.update_ai_state("PROCESSING")
+        self.core_hud.set_live_subtitle("Synthesizing response locally...")
+
         self._active_brain_req_id = self.brain_thread.process(text)
 
     @pyqtSlot(int, str)
-    def _on_brain_token(self, req_id: int, token: str):
+    def _on_brain_token(self, req_id: int, token: str) -> None:
         if req_id != self._active_brain_req_id:
             return
         self.chat_view.append_ai_stream_token(token)
+        if not self._is_speak_active() and self.chat_view._stream_buffer:
+            self.core_hud.set_live_subtitle(self.chat_view._stream_buffer)
 
     @pyqtSlot(int, str)
-    def _on_brain_sentence(self, req_id: int, sentence: str):
-        """
-        Called for each complete sentence as the LLM generates it.
-        Sends the sentence to TTS for pipelined speech synthesis —
-        Dhatri starts speaking Sentence 1 while the LLM generates Sentence 2+.
-        """
+    def _on_brain_sentence(self, req_id: int, sentence: str) -> None:
         if req_id != self._active_brain_req_id:
             return
+        if self.listen_thread and self.speak_thread and not self.speak_thread.is_muted:
+            self._echo_unmute_timer.stop()
+            self.listen_thread.set_echo_mute(True)
+            self.header_bar.set_echo_gated(True)
+        self.core_hud.set_live_subtitle(sentence)
         self.speak_thread.speak(sentence)
+        self._sync_echo_mute()
 
     @pyqtSlot(int, str)
-    def _on_brain_response_complete(self, req_id: int, response: str):
-        """
-        Called when the full LLM response is complete.
-        Finalizes the streamed message with rich markdown and code cards.
-        """
+    def _on_brain_response_complete(self, req_id: int, response: str) -> None:
         if req_id != self._active_brain_req_id:
             return
+        self._brain_busy = False
         self.chat_view.finish_ai_stream(response)
-        self.header_bar.update_state(self.current_listen_state)
+        self.core_hud.set_live_subtitle(response)
+        if not self._is_speak_active():
+            self.header_bar.update_state(self.current_listen_state)
+            self.input_bar.update_audio_state(self.current_listen_state)
+            self.input_bar.set_ai_busy(False)
+            self.core_hud.update_ai_state(self.current_listen_state)
+        self._sync_echo_mute()
 
     @pyqtSlot(int)
-    def _on_brain_cancelled(self, req_id: int):
+    def _on_brain_cancelled(self, req_id: int) -> None:
         if req_id != self._active_brain_req_id:
             return
+        self._brain_busy = False
         self.chat_view.hide_thinking()
-        self.header_bar.update_state(self.current_listen_state)
+        if not self._is_speak_active():
+            self.header_bar.update_state(self.current_listen_state)
+            self.input_bar.update_audio_state(self.current_listen_state)
+            self.input_bar.set_ai_busy(False)
+            self.core_hud.update_ai_state(self.current_listen_state)
+        self._sync_echo_mute()
 
     @pyqtSlot(int, str)
-    def _on_brain_error(self, req_id: int, error_msg: str):
-        """Called when the Brain encounters an error during processing."""
+    def _on_brain_error(self, req_id: int, error_msg: str) -> None:
         if req_id != 0 and req_id != self._active_brain_req_id:
             return
+        self._brain_busy = False
         self.chat_view.discard_ai_stream()
         self.chat_view.hide_thinking()
-        self.chat_view.add_system_notice(f"Brain: {error_msg}", "⚠️")
-        self.header_bar.update_state(self.current_listen_state)
+        self.chat_view.add_system_notice(f"Brain: {error_msg}", "!")
+        self.core_hud.set_live_subtitle(error_msg)
+        if not self._is_speak_active():
+            self.header_bar.update_state(self.current_listen_state)
+            self.input_bar.update_audio_state(self.current_listen_state)
+            self.input_bar.set_ai_busy(False)
+            self.core_hud.update_ai_state("ERROR", error_msg)
+        self._sync_echo_mute()
 
-    def handle_clear_chat(self):
+    @pyqtSlot(str)
+    def _on_brain_reminder_due(self, announcement: str) -> None:
+        msg = (announcement or "").strip()
+        if not msg:
+            return
+        self.chat_view.add_system_notice(msg, "⏰")
+        self.core_hud.set_live_subtitle(msg)
+        if self.speak_thread and not self.speak_thread.is_muted:
+            if self.listen_thread:
+                self._echo_unmute_timer.stop()
+                self.listen_thread.set_echo_mute(True)
+                self.header_bar.set_echo_gated(True)
+            self.speak_thread.speak(msg)
+            self._sync_echo_mute()
+
+    def handle_clear_chat(self) -> None:
         self.chat_view.clear_chat()
-        # Stop any ongoing speech and brain inference
+        self._brain_busy = False
         if self.speak_thread:
             self.speak_thread.interrupt()
-        # Also clear the Brain's conversation window so context resets
         if self.brain_thread:
             self._active_brain_req_id += 1
             self.brain_thread.clear_conversation()
+        self.input_bar.set_ai_busy(False)
+        self._sync_echo_mute()
         self.header_bar.update_state(self.current_listen_state)
+        self.core_hud.update_ai_state(self.current_listen_state)
+        self._sync_workspace_mode()
 
-    def show_diagnostics(self):
-        diag = DiagnosticsDialog(self)
-        diag.exec()
-
-    def show_settings(self):
+    def show_settings(self) -> None:
         diag = SettingsDialog(self)
         diag.settings_applied.connect(self._on_settings_applied)
         diag.exec()
 
-    def show_face_enrollment(self):
-        from gui.components.face_enrollment_dialog import FaceEnrollmentDialog
-        from vision_microservice import main_vision_service as vms
-
-        before = vms.list_enrolled_people() if vms._face_engine is not None else None
-        before_sig = (
-            [(p["name"], p["count"]) for p in before] if before is not None else None
-        )
-        dlg = FaceEnrollmentDialog(self)
-        latest_counts = {"people": 0, "templates": 0, "changed": False}
-
-        def _on_updated(people: int, templates: int):
-            latest_counts["people"] = people
-            latest_counts["templates"] = templates
-            latest_counts["changed"] = True
-
-        dlg.faces_updated.connect(_on_updated)
-        dlg.exec()
-        if latest_counts["changed"]:
-            after = vms.list_enrolled_people()
-            after_sig = [(p["name"], p["count"]) for p in after]
-            if before_sig is None or after_sig != before_sig:
-                p_cnt = latest_counts["people"]
-                t_cnt = latest_counts["templates"]
-                self.chat_view.add_system_notice(
-                    f"Known Faces updated: {p_cnt} {'person' if p_cnt == 1 else 'people'} ({t_cnt} templates)",
-                    "👤",
-                )
-
-    def _on_settings_applied(self, new_config):
-        # Update active voice
+    def _on_settings_applied(self, new_config) -> None:
         voice_path = new_config.get("voice", {}).get("default_voice")
-        if voice_path and self.speak_thread:
-            self.speak_thread.set_voice(voice_path)
+        if self.speak_thread:
+            if voice_path:
+                self.speak_thread.set_voice(voice_path)
+            self.speak_thread.reload_config()
 
-        # Update auto-send UI toggle
         auto_send = new_config.get("general", {}).get("auto_send", True)
         self.input_bar.auto_send_btn.setChecked(auto_send)
 
-        # If vision was active, restart only if camera index or YOLO model changed;
-        # otherwise hot-reload frame_skip / confidence / similarity thresholds in place.
+        self.header_bar.set_offline_mode(bool(new_config.get("brain", {}).get("offline_mode", False)))
+
         if self.vision_panel and hasattr(self.vision_panel, "refresh_model_tag"):
             self.vision_panel.refresh_model_tag()
         if self.video_thread and self.video_thread.isRunning():
@@ -602,19 +813,22 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
 
-        # If listen was active and audio settings changed, restart listen thread
+        self._barge_in_enabled = bool(
+            new_config.get("audio", {}).get(
+                "barge_in_enabled", config.get("audio", "barge_in_enabled", False)
+            )
+        )
         if self.listen_thread and self.listen_thread.isRunning():
             self.stop_listen()
             self.start_listen()
 
-        # Reload Brain settings live
         if self.brain_thread:
             self.brain_thread.reload_config()
 
-        self.chat_view.add_system_notice("Preferences and hardware settings updated", "⚙️")
+        self.chat_view.add_system_notice("Preferences and hardware settings updated", "◈")
+        self._refresh_live_telemetry()
 
-    def closeEvent(self, event):
-        # If minimize to tray is enabled, hide window instead of terminating
+    def closeEvent(self, event) -> None:
         if not self._is_force_quitting and config.get("general", "minimize_to_tray", False):
             event.ignore()
             self.hide()
@@ -623,10 +837,15 @@ class MainWindow(QMainWindow):
                     "Project Dhatri",
                     "Dhatri is running in the background. Click the tray icon to restore.",
                     QSystemTrayIcon.MessageIcon.Information,
-                    2500
+                    2500,
                 )
             return
 
+        self._initial_telemetry_timer.stop()
+        self._telemetry_timer.stop()
+        self._echo_unmute_timer.stop()
+        self.chat_view.stop_timers()
+        self.biometric_view.stop_preview()
         self.stop_vision()
         self.stop_listen()
         if self.brain_thread:

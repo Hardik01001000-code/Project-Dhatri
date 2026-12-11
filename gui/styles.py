@@ -1,199 +1,225 @@
-"""
-Project Dhatri - Modern Dark Cyber-Glass Design System & Stylesheets
+"""Project Dhatri — CyberLife FUI Design System & Stylesheets.
+
+Implements the color tokens, typography hierarchy, and smoked-glass tactical UI
+styles derived from the Project Dhatri Stitch specification.
 """
 
-DARK_THEME_QSS = """
+from __future__ import annotations
+
+# --- Core CyberLife FUI Color Tokens ---
+COLOR_BG = "#07090D"
+COLOR_SURFACE_DIM = "#0A0D14"
+COLOR_SURFACE = "#0E121A"
+COLOR_SURFACE_CONTAINER = "#131924"
+
+COLOR_PRIMARY = "#38BDF8"        # Ice-Cyan (Active AI, optics, neural links)
+COLOR_PRIMARY_HOVER = "#7DD3FC"
+COLOR_ON_PRIMARY = "#07090D"
+COLOR_SECONDARY = "#F59E0B"      # Amber (Hardware load, thermal, alerts)
+COLOR_SUCCESS = "#34D399"        # Emerald (Engaged, verified)
+COLOR_ERROR = "#F87171"          # Coral (Interrupt, critical, cooldown)
+
+COLOR_TEXT_PRIMARY = "#F0F6FC"
+COLOR_TEXT_SECONDARY = "#94A3B8"
+COLOR_TEXT_MUTED = "#8896AB"
+
+COLOR_BORDER = "#1E2636"
+COLOR_OUTLINE = "#2B364A"
+COLOR_BORDER_SUBTLE = "#141A24"
+
+# Legacy constant aliases kept for any external imports
+COLOR_BG_DARK = COLOR_BG
+COLOR_SURFACE_LIGHT = COLOR_SURFACE_CONTAINER
+COLOR_CYAN = COLOR_PRIMARY
+COLOR_VIOLET = COLOR_PRIMARY
+COLOR_PINK = COLOR_ERROR
+COLOR_EMERALD = COLOR_SUCCESS
+COLOR_AMBER = COLOR_SECONDARY
+
+FONT_DISPLAY = "'Space Grotesk', 'Bahnschrift', 'Segoe UI', sans-serif"
+FONT_BODY = "'Inter', 'Segoe UI', sans-serif"
+FONT_MONO = "'JetBrains Mono', 'Cascadia Mono', 'Consolas', monospace"
+
+DARK_THEME_QSS = f"""
 /* Global Window & Base Widgets */
-QMainWindow, QWidget#centralWidget {
-    background-color: #0b0e17;
-    color: #e2e8f0;
-    font-family: 'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-    font-size: 14px;
-}
+QMainWindow, QWidget#centralWidget {{
+    background-color: {COLOR_BG};
+    color: {COLOR_TEXT_PRIMARY};
+    font-family: {FONT_BODY};
+    font-size: 13px;
+}}
 
-QWidget {
+QWidget {{
     outline: none;
-}
+    color: {COLOR_TEXT_PRIMARY};
+}}
 
-/* Glass Panels & Containers */
-QFrame#cardPanel, QFrame#sidebarPanel {
-    background-color: #121826;
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    border-radius: 16px;
-}
-
-QFrame#headerBar {
-    background-color: rgba(18, 24, 38, 0.85);
+/* Transparent FUI Header */
+QFrame#headerBar {{
+    background-color: rgba(7, 9, 13, 0.78);
+    border: none;
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-}
+}}
+
+/* Smoked Glass Panels */
+QFrame#cardPanel, QFrame#sidebarPanel, QFrame#hudGlass {{
+    background-color: rgba(14, 18, 26, 0.62);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 2px;
+}}
 
 /* Scrollbars */
-QScrollBar:vertical {
+QScrollBar:vertical {{
     border: none;
     background: transparent;
-    width: 6px;
-    margin: 4px 0 4px 0;
-}
+    width: 5px;
+    margin: 4px 0px;
+}}
 
-QScrollBar::handle:vertical {
-    background: rgba(255, 255, 255, 0.15);
+QScrollBar::handle:vertical {{
+    background: rgba(56, 189, 248, 0.25);
     min-height: 24px;
-    border-radius: 3px;
-}
+    border-radius: 2px;
+}}
 
-QScrollBar::handle:vertical:hover {
-    background: #8b5cf6;
-}
+QScrollBar::handle:vertical:hover {{
+    background: {COLOR_PRIMARY};
+}}
 
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
     height: 0px;
-}
-
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
     background: transparent;
-}
+}}
 
-/* Buttons */
-QPushButton {
-    font-family: 'Segoe UI', 'Inter', sans-serif;
-    font-size: 13px;
-    font-weight: 600;
-    color: #94a3b8;
-    background-color: rgba(255, 255, 255, 0.04);
+/* Tactical Pill & Action Buttons */
+QPushButton {{
+    font-family: {FONT_MONO};
+    font-size: 11px;
+    font-weight: 500;
+    color: {COLOR_TEXT_SECONDARY};
+    background-color: rgba(14, 18, 26, 0.58);
     border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 10px;
-    padding: 8px 16px;
-}
+    border-radius: 4px;
+    padding: 6px 12px;
+}}
 
-QPushButton:hover {
-    color: #ffffff;
-    background-color: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.18);
-}
+QPushButton:hover {{
+    color: {COLOR_PRIMARY};
+    background-color: rgba(56, 189, 248, 0.10);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+}}
 
-QPushButton:pressed {
-    background-color: rgba(255, 255, 255, 0.12);
-}
+QPushButton:pressed {{
+    background-color: rgba(56, 189, 248, 0.20);
+}}
 
-/* Active / Checked Button States */
-QPushButton:checked {
-    color: #ffffff;
-    background-color: rgba(139, 92, 246, 0.2);
-    border: 1px solid #8b5cf6;
-}
+/* Header Navigation Pill Buttons */
+QPushButton#navPill {{
+    border-radius: 13px;
+    padding: 4px 12px;
+    font-size: 10px;
+    letter-spacing: 1px;
+}}
 
-QPushButton:checked:hover {
-    background-color: rgba(139, 92, 246, 0.3);
-    border: 1px solid #a78bfa;
-}
+QPushButton#navPill:checked, QPushButton#visionToggleBtn:checked,
+QPushButton#listenToggleBtn:checked {{
+    color: {COLOR_PRIMARY};
+    background-color: rgba(56, 189, 248, 0.15);
+    border: 1px solid rgba(56, 189, 248, 0.55);
+    font-weight: 600;
+}}
 
-/* Specific Action Pill Buttons */
-QPushButton#visionToggleBtn:checked {
-    color: #38bdf8;
-    background-color: rgba(56, 189, 248, 0.18);
-    border: 1px solid #38bdf8;
-}
+QPushButton#visionToggleBtn, QPushButton#listenToggleBtn,
+QPushButton#muteToggleBtn {{
+    border-radius: 13px;
+    padding: 4px 12px;
+    font-size: 10px;
+    letter-spacing: 0.8px;
+}}
 
-QPushButton#listenToggleBtn:checked {
-    color: #a78bfa;
-    background-color: rgba(139, 92, 246, 0.22);
-    border: 1px solid #8b5cf6;
-}
+QPushButton#muteToggleBtn:checked {{
+    color: {COLOR_ERROR};
+    background-color: rgba(248, 113, 113, 0.14);
+    border: 1px solid rgba(248, 113, 113, 0.45);
+}}
 
-QPushButton#muteToggleBtn:checked {
-    color: #fb7185;
-    background-color: rgba(251, 113, 133, 0.2);
-    border: 1px solid #fb7185;
-}
+/* Primary Cyan CTA */
+QPushButton#primaryCta, QPushButton#sendBtn {{
+    background-color: {COLOR_PRIMARY};
+    color: {COLOR_ON_PRIMARY};
+    border: 1px solid {COLOR_PRIMARY};
+    border-radius: 16px;
+    font-family: {FONT_MONO};
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 1.2px;
+    padding: 6px 18px;
+}}
 
-/* Primary Accent Send Button */
-QPushButton#sendBtn {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #6366f1, stop:1 #8b5cf6);
-    color: #ffffff;
-    border: none;
-    border-radius: 20px;
-    font-size: 14px;
-    font-weight: bold;
-    padding: 0px;
-}
+QPushButton#primaryCta:hover, QPushButton#sendBtn:hover {{
+    background-color: {COLOR_PRIMARY_HOVER};
+    border-color: {COLOR_PRIMARY_HOVER};
+}}
 
-QPushButton#sendBtn:hover {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #4f46e5, stop:1 #7c3aed);
-}
+QPushButton#primaryCta:disabled, QPushButton#sendBtn:disabled {{
+    background-color: rgba(255, 255, 255, 0.06);
+    color: rgba(255, 255, 255, 0.28);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+}}
 
-QPushButton#sendBtn:pressed {
-    background: #4338ca;
-}
+/* Floating Capsule Input Bar */
+QFrame#inputCapsule {{
+    background-color: rgba(14, 18, 26, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 26px;
+}}
 
-QPushButton#sendBtn:disabled {
-    background: rgba(255, 255, 255, 0.05);
-    color: rgba(255, 255, 255, 0.25);
-    border: 1px solid rgba(255, 255, 255, 0.05);
-}
+QFrame#inputCapsule:focus-within {{
+    border: 1px solid rgba(56, 189, 248, 0.55);
+    background-color: rgba(14, 18, 26, 0.90);
+}}
 
-/* Input Bar Capsule */
-QFrame#inputCapsule {
-    background-color: #151c2c;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    border-radius: 24px;
-}
-
-QFrame#inputCapsule:focus-within {
-    border: 1px solid #8b5cf6;
-    background-color: #171f32;
-}
-
-/* Text Input Inside Capsule */
-QTextEdit#chatInput {
+QTextEdit#chatInput {{
     background-color: transparent;
-    color: #f8fafc;
-    font-family: 'Segoe UI', 'Inter', sans-serif;
-    font-size: 14px;
+    color: {COLOR_TEXT_PRIMARY};
+    font-family: {FONT_BODY};
+    font-size: 13px;
     border: none;
     padding: 6px 4px;
-    selection-background-color: #8b5cf6;
-    selection-color: #ffffff;
-}
+    selection-background-color: {COLOR_PRIMARY};
+    selection-color: {COLOR_ON_PRIMARY};
+}}
 
-/* Labels */
-QLabel {
-    color: #e2e8f0;
-}
+/* Labels & Headers */
+QLabel {{
+    color: {COLOR_TEXT_PRIMARY};
+    background-color: transparent;
+}}
 
-QLabel#brandTitle {
-    font-size: 16px;
-    font-weight: 800;
-    letter-spacing: 1.5px;
-    color: #ffffff;
-}
+QLabel#brandTitle {{
+    font-family: {FONT_DISPLAY};
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 3px;
+    color: {COLOR_TEXT_PRIMARY};
+}}
 
-QLabel#brandSubtitle {
+QLabel#brandSubtitle {{
+    font-family: {FONT_MONO};
     font-size: 10px;
-    font-weight: 600;
-    color: #818cf8;
-    letter-spacing: 1px;
-}
+    font-weight: 500;
+    color: {COLOR_PRIMARY};
+    letter-spacing: 1.5px;
+}}
 
-/* Tooltips */
-QToolTip {
-    background-color: #1e2638;
-    color: #f1f5f9;
-    border: 1px solid rgba(255, 255, 255, 0.15);
-    border-radius: 8px;
-    padding: 6px 10px;
-    font-size: 12px;
-}
+QToolTip {{
+    background-color: {COLOR_SURFACE_CONTAINER};
+    color: {COLOR_TEXT_PRIMARY};
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: 4px;
+    padding: 5px 9px;
+    font-family: {FONT_MONO};
+    font-size: 11px;
+}}
 """
-
-# Palette Constants
-COLOR_BG_DARK = "#0b0e17"
-COLOR_SURFACE = "#121826"
-COLOR_SURFACE_LIGHT = "#182032"
-COLOR_CYAN = "#00f0ff"
-COLOR_VIOLET = "#8b5cf6"
-COLOR_PINK = "#f43f5e"
-COLOR_EMERALD = "#10b981"
-COLOR_AMBER = "#f59e0b"
-COLOR_TEXT_PRIMARY = "#f8fafc"
-COLOR_TEXT_SECONDARY = "#94a3b8"
-COLOR_TEXT_MUTED = "#64748b"
