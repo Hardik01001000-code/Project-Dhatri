@@ -293,6 +293,7 @@ class _ListenPipeline:
         """Process one 30ms frame in RECORDING state. Returns False if stream died."""
         if self.mute_event and self.mute_event.is_set() and not self.barge_in_enabled:
             self.recorder.abort()
+            self.detector.start_cooldown()
             _handle_post_mute_resync(
                 self.stream_manager,
                 self.conditioner,
@@ -320,12 +321,10 @@ class _ListenPipeline:
         chunks, discard_reason, duration_sec = self.recorder.finalize()
         if discard_reason:
             print(f"[Dhatri Listen] {discard_reason}", flush=True)
-            if "below noise floor" in discard_reason:
-                self.diagnostics.false_triggers += 1
-                _emit(self.state_queue, "WARN", discard_reason)
-                warn_boost = self.detector.record_outcome(was_empty=True)
-                if warn_boost:
-                    _emit(self.state_queue, "WARN", warn_boost)
+            self.diagnostics.false_triggers += 1
+            warn_boost = self.detector.record_outcome(was_empty=True)
+            if warn_boost:
+                _emit(self.state_queue, "WARN", warn_boost)
             self._reset_to_wakeword()
             return
 

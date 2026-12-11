@@ -57,6 +57,12 @@ HARD_NEGATIVE_PHRASES = [
     "Hello how are you doing today",
     "What is the weather like outside right now",
     "Tell me a story about space exploration",
+    "Let me think about that for a moment",
+    "Could you clarify what you mean by that",
+    "Sure, I can help you with that right away",
+    "The weather is looking pretty clear today",
+    "Do you want me to open the settings",
+    "Wait a second, let me check",
 ]
 
 
@@ -268,16 +274,19 @@ def extract_features_clean(oww: Model, audio_np: np.ndarray) -> List[np.ndarray]
     Flush with 2.0s clean silence before feeding audio_np so OWW's random-noise reset
     embeddings never leak into training windows. Returns one (16, 96) window per 80ms chunk.
     """
-    silence = np.zeros(1280, dtype=np.int16)
-    for _ in range(25):  # 2.0s silence flush
-        oww.predict(silence)
+    n_chunks = len(audio_np) // 1280
+    if n_chunks == 0:
+        return []
+
+    usable = audio_np[: n_chunks * 1280]
+    padded = np.concatenate([np.zeros(25600, dtype=np.int16), usable])
+    oww.preprocessor(padded)
+    buf = oww.preprocessor.feature_buffer
 
     features: List[np.ndarray] = []
-    for i in range(0, len(audio_np) - 1279, 1280):
-        oww.predict(audio_np[i : i + 1280])
-        buf = oww.preprocessor.feature_buffer
-        if len(buf) >= 16:
-            features.append(buf[-16:].copy())
+    start_idx = max(16, len(buf) - n_chunks)
+    for end_idx in range(start_idx + 1, len(buf) + 1):
+        features.append(buf[end_idx - 16 : end_idx].copy())
     return features
 
 
@@ -450,7 +459,7 @@ def _evaluate_candidate(
         if max_score(arr) >= 0.30:
             clean_pass += 1
         noisy = np.clip(
-            arr.astype(np.float32) * 0.3 + np.random.normal(0, 300.0, len(arr)),
+            arr.astype(np.float32) * 0.5 + np.random.normal(0, 100.0, len(arr)),
             -32768,
             32767,
         ).astype(np.int16)
