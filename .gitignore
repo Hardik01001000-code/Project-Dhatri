@@ -5,6 +5,9 @@ __pycache__/
 *$py.class
 .env
 config.json
+credentials.json
+token.json
+Dhatri_Inbox/
 .pytest_cache/
 .coverage
 htmlcov/
@@ -53,6 +56,9 @@ speak_microservice/output/
 *.png
 *.bmp
 *.gif
+!gui/assets/
+!gui/assets/*.jpg
+!gui/assets/*.png
 
 # OS generated files
 .DS_Store
