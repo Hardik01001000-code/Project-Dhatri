@@ -11,6 +11,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "input_device_name": None,
         "input_device_host_api": None,
         "output_device_index": None,
+        "output_device_name": None,
+        "output_device_host_api": None,
         "wake_word_threshold": 0.3,
         "silence_threshold": 1.4,
         "min_speech_rms": 180.0,
@@ -32,7 +34,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "voice": {
         "default_voice": "default_voice.wav",
+        "base_speaker": "EN-US",
+        "clone_mode": "auto",
         "speed": 1.0,
+        "sdp_ratio": 0.45,
+        "noise_scale": 0.65,
+        "noise_scale_w": 0.85,
+        "vc_tau": 0.55,
         "is_muted": False
     },
     "vision": {

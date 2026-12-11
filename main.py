@@ -25,6 +25,11 @@ except Exception as e:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 # Must be imported after the environment is potentially re-launched
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
+import numpy  # noqa: F401  # Avoid concurrent numpy._typing circular import in worker threads
 import torch
 # Pre-initialize PyTorch CUDA in the main thread to prevent multi-threading initialization crashes on Windows.
 if torch.cuda.is_available():

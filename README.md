@@ -119,11 +119,15 @@ Project-Dhatri/
 │
 ├── speak_microservice/                  # 🔊 Text-to-Speech + Voice Cloning
 │   ├── main.py                          # Interactive TTS CLI
-│   ├── tts_engine.py                    # MeloTTS + OpenVoice V2 engine
-│   ├── text_normalizer.py               # Speech sanitization (markdown, URLs, symbols)
-│   ├── set_default_voice.py             # Configure reference voice
+│   ├── tts_engine.py                    # MeloTTS + GPU-direct OpenVoice V2 + Smart Bypass
+│   ├── text_normalizer.py               # Speech sanitization (markdown, URLs, units, symbols)
+│   ├── english_g2p.py                   # Contractions, homographs, acronyms & FP16 BERT G2P
+│   ├── pronunciations.json              # Custom ARPAbet lexicon (Dhatri, Hardik, tech terms)
+│   ├── audio_post.py                    # DSP mastering & gapless OutputStream playback
+│   ├── set_default_voice.py             # Validate & configure reference voice
 │   ├── setup_env.py                     # Download OpenVoice V2 checkpoints
-│   ├── test_tts.py                      # Verification script
+│   ├── test_tts.py                      # End-to-end verification script
+│   ├── tests/                           # Offline unit tests
 │   ├── requirements.txt
 │   └── README.md
 │
@@ -259,6 +263,7 @@ Each subsystem includes an offline `unittest` suite:
 ```bash
 python -m unittest discover -s brain/tests -v
 python -m unittest discover -s listen_microservice/tests -v
+python -m unittest discover -s speak_microservice/tests -v
 python -m unittest discover -s vision_microservice/tests -v
 ```
 
