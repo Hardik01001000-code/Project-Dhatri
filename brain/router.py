@@ -38,6 +38,25 @@ _PERSONAL_TRIGGER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     ("vision sensor cue", re.compile(r"\b(?:camera|webcam|do\s+you\s+see|what\s+do\s+you\s+see)\b", re.IGNORECASE)),
+    (
+        "telugu/tenglish personal cue",
+        re.compile(
+            r"\b(?:repu|eeroju|eroju|ellundi|ninna|ivala|gurthu|gurtu|naa)\b"
+            r"|\bna\s+(?:schedule|meeting|reminder|notes?|calendar|peru|name|work)\b"
+            r"|(?:^|\s)(?:ఈరోజు|రేపు|ఎల్లుండి|నిన్న|ఇవాళ|నా|నాకు|నన్ను|నాది)(?=$|[\s,.!?;:'\"()])"
+            r"|(?:^|\s)(?:గుర్తు|రిమైండర్|షెడ్యూల్|క్యాలెండర్)[\u0C00-\u0C7F]*",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "hindi/hinglish personal cue",
+        re.compile(
+            r"\b(?:kal|aaj|parso|mera|meri|mere|mujhe)\b|\byaad\s+(?:dila|rakh)\w*\b"
+            r"|(?:^|\s)(?:कल|आज|परसों|मेरा|मेरी|मेरे|मुझे)(?=$|[\s,.!?;:'\"()])"
+            r"|(?:^|\s)(?:याद\s+दिला|याद\s+रख|रिमाइंडर|शेड्यूल)[\u0900-\u097F]*",
+            re.IGNORECASE,
+        ),
+    ),
 )
 _GREETING_RE = re.compile(
     r"^\s*(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|thanks?|thank\s+you)"
@@ -142,7 +161,18 @@ class PrivacyFirewall:
                 reasons.append(label)
 
         for entity in self._collect_fact_tokens():
-            if re.search(rf"\b{re.escape(entity)}\b", text, re.IGNORECASE):
+            if all(ord(ch) < 128 for ch in entity):
+                matched = bool(re.search(rf"\b{re.escape(entity)}\b", text, re.IGNORECASE))
+            else:
+                # Avoid Python \b failure on trailing Indic combining marks (Mn/Mc).
+                matched = bool(
+                    re.search(
+                        rf"(?:^|(?<=[\s,.;:!?'\"()])){re.escape(entity)}(?=$|[\s,.;:!?'\"()])",
+                        text,
+                        re.IGNORECASE,
+                    )
+                )
+            if matched:
                 reasons.append(f"stored fact entity ({entity})")
                 break
 
@@ -155,7 +185,8 @@ class PrivacyFirewall:
             key_phrase = str(row.get("key") or "").replace("_", " ").strip()
             if key_phrase.lower().startswith("inbox "):
                 key_phrase = key_phrase[6:].strip()
-            if len(key_phrase) >= 4 and key_phrase.lower() not in _STOPWORDS:
+            is_hashed_key = bool(re.fullmatch(r"fact\s+[0-9a-f]{10}", key_phrase.lower()))
+            if not is_hashed_key and len(key_phrase) >= 4 and key_phrase.lower() not in _STOPWORDS:
                 self._add_unique_token(tokens, seen, key_phrase)
 
             content = str(row.get("content") or "").strip()
@@ -178,6 +209,8 @@ class PrivacyFirewall:
                     continue
                 if tok.lower() not in _STOPWORDS and len(tok) >= 3:
                     self._add_unique_token(tokens, seen, tok)
+            for indic_match in re.finditer(r"[\u0900-\u097F\u0C00-\u0C7F]{3,}", content):
+                self._add_unique_token(tokens, seen, indic_match.group(0))
         return tokens
 
     @staticmethod
@@ -374,7 +407,11 @@ class SplitBrainRouter:
                 offline_mode=offline_mode,
             )
         return self._run_local_read(
-            text, visual_context=visual_context, history=history, now=now
+            text,
+            visual_context=visual_context,
+            history=history,
+            search_keywords=getattr(extraction, "search_keywords", None),
+            now=now,
         )
 
     def _fallback_when_clerk_unavailable(
@@ -592,10 +629,14 @@ class SplitBrainRouter:
         image_b64: str | None = None,
         visual_context: str | None = None,
         history: list[dict[str, str]] | None = None,
+        search_keywords: str | None = None,
         now: datetime | None = None,
     ) -> BrainResponse:
-        query_emb = self.local_clerk.embed(prompt)
-        memories = self.db.search_memories(prompt, query_embedding=query_emb, top_k=5)
+        clean_kw = (search_keywords or "").strip()
+        embed_input = clean_kw or prompt
+        fts_input = f"{prompt} {clean_kw}".strip() if clean_kw else prompt
+        query_emb = self.local_clerk.embed(embed_input)
+        memories = self.db.search_memories(fts_input, query_embedding=query_emb, top_k=5)
         reminders = self.db.list_reminders(status="pending", limit=10)
         try:
             answer = self.local_clerk.answer_local(

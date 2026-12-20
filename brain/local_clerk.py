@@ -37,6 +37,19 @@ _AMPM_TIME_RE = re.compile(
     re.IGNORECASE,
 )
 _H24_TIME_RE = re.compile(r"(?:at|@)\s*([01]?\d|2[0-3]):([0-5]\d)\b", re.IGNORECASE)
+_INDIC_HOUR_RE = re.compile(
+    r"(?:^|(?<=[\s,]))(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(?:gantalaku|gantalu|baje|గంటలకు|గంటల|बजे)(?=$|[\s,.!?;:])",
+    re.IGNORECASE,
+)
+_INDIC_PM_RE = re.compile(
+    r"\b(?:sayantram|saayantram|madhyahnam|ratram|raatri|shaam|raat|dopahar|evening|night|afternoon)\b"
+    r"|(?:^|\s)(?:సాయంత్రం|రాత్రి|మధ్యాహ్నం|शाम|रात|दोपहर)(?=$|[\s,.!?;:])",
+    re.IGNORECASE,
+)
+_INDIC_AM_RE = re.compile(
+    r"\b(?:udayam|subah|morning)\b|(?:^|\s)(?:ఉదయం|सुबह)(?=$|[\s,.!?;:])",
+    re.IGNORECASE,
+)
 _ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 _WEEKDAY_MAP = {
     "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
@@ -65,6 +78,7 @@ class ClerkExtraction(BaseModel):
 
     route: RouteType
     actions: list[ExtractedAction] = Field(default_factory=list)
+    search_keywords: str | None = None
 
 
 def strip_think_tags(text: str) -> str:
@@ -126,6 +140,19 @@ def _extract_explicit_clock_time(text: str) -> dt_time | None:
         return dt_time(hour=int(m_24.group(1)), minute=int(m_24.group(2)), second=0)
 
     low = (text or "").lower()
+    m_indic = _INDIC_HOUR_RE.search(text or "")
+    if m_indic:
+        hour = int(m_indic.group(1))
+        minute = int(m_indic.group(2) or 0)
+        if _INDIC_PM_RE.search(text or ""):
+            if hour != 12:
+                hour += 12
+            return dt_time(hour=hour, minute=minute, second=0)
+        if _INDIC_AM_RE.search(text or ""):
+            if hour == 12:
+                hour = 0
+            return dt_time(hour=hour, minute=minute, second=0)
+
     if re.search(r"\bnoon\b", low):
         return dt_time(12, 0, 0)
     if re.search(r"\bmidnight\b", low):
@@ -142,11 +169,15 @@ def _extract_explicit_date(text: str, ref_date: date) -> date | None:
             return date.fromisoformat(m_iso.group(1))
         except ValueError:
             pass
-    if re.search(r"\bday\s+after\s+tomorrow\b", low):
+    if re.search(r"\bday\s+after\s+tomorrow\b|\bellundi\b|\bparso\b|(?:^|\s)(?:ఎల్లుండి|परसों)(?=$|[\s,.!?;:])", low):
         return ref_date + timedelta(days=2)
-    if re.search(r"\btomorrow\b", low):
+    if re.search(r"\btomorrow\b|\brepu\b|\bkal\b|(?:^|\s)(?:రేపు|कल)(?=$|[\s,.!?;:])", low):
         return ref_date + timedelta(days=1)
-    if re.search(r"\b(?:today|tonight|this\s+evening|this\s+afternoon|this\s+morning)\b", low):
+    if re.search(
+        r"\b(?:today|tonight|this\s+evening|this\s+afternoon|this\s+morning|eeroju|eroju|ivala|aaj)\b"
+        r"|(?:^|\s)(?:ఈరోజు|ఇవాళ|आज)(?=$|[\s,.!?;:])",
+        low,
+    ):
         return ref_date
     m_wd = _WEEKDAY_RE.search(low)
     if m_wd:
@@ -594,7 +625,13 @@ class LocalClerk:
             "(example: 3pm=15:00:00, 4pm=16:00:00). "
             "Use type='fact' for permanent personal facts, type='ephemeral' with expires_at for temporary date-bound context, "
             "type='reminder' with trigger_at for alerts/events, and type='note' for general notes. "
-            "Set sync_to_google=false if '#local' appears anywhere in the input."
+            "Set sync_to_google=false if '#local' appears anywhere in the input. "
+            "User input may be in English, Telugu, Tenglish, Hindi, Hinglish, or Gen-Z/internet slang; "
+            "understand the meaning natively and always write concise English `title` strings. "
+            "Examples: 'Repu 5pm ki dentist gurthu cheyyi' -> LOCAL_REMINDER; "
+            "'Yo lock in a reminder at 6pm no cap' -> LOCAL_REMINDER; "
+            "'Kal mera meeting kab hai?' -> LOCAL_MEMORY_READ with search_keywords='meeting'. "
+            "For LOCAL_MEMORY_READ queries in Telugu, Hindi, or slang, set search_keywords to concise English lookup words."
         )
 
         prompt_parts = []
@@ -627,7 +664,11 @@ class LocalClerk:
             )
             for act in extraction.actions
         ]
-        return ClerkExtraction(route=extraction.route, actions=validated)
+        return ClerkExtraction(
+            route=extraction.route,
+            actions=validated,
+            search_keywords=extraction.search_keywords,
+        )
 
     def answer_local(
         self,
@@ -650,7 +691,8 @@ class LocalClerk:
             f"{time_ctx}\n"
             "Answer using ONLY the verified local context below. If the context does not contain "
             "an answer, say so honestly without inventing dates or facts.\n"
-            "Output rule: Reply in clean, natural, speakable plain text. "
+            "User input may be in English, Telugu, Tenglish, Hindi, Hinglish, or modern Gen-Z/internet slang; "
+            "understand it natively and ALWAYS respond in clean, natural, speakable English plain text. "
             "Do NOT output JSON, markdown symbols (#, *, `, _), bullet lists, or URLs.\n\n"
             f"Active Memories:\n{mem_block}\n\n"
             f"Upcoming / Pending Reminders:\n{rem_block}"

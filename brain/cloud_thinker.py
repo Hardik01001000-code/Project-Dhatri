@@ -14,7 +14,8 @@ from brain.config import BrainConfig
 
 _CLOUD_SYSTEM_INSTRUCTION = (
     "You are answering a general-knowledge question with no user memory or personal context. "
-    "Respond concisely in clear, natural, speakable plain text. "
+    "The user may write in English, Telugu, Tenglish, Hindi, Hinglish, or modern Gen-Z/internet slang; "
+    "understand the intent natively and respond concisely in clear, natural, speakable English plain text. "
     "Do NOT use markdown formatting (#, *, **, `, _), bullet symbols, raw JSON, or URLs."
 )
 

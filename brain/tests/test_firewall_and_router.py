@@ -230,3 +230,66 @@ def test_visual_query_when_vision_offline_returns_offline_without_leaking_facts(
             assert "off" in resp.spoken_text.lower()
         finally:
             engine.shutdown()
+
+
+def test_privacy_firewall_blocks_telugu_tenglish_and_hindi_personal_cues(tmp_path: Path) -> None:
+    from brain.db import BrainDatabase
+    from brain.router import PrivacyFirewall
+
+    db = BrainDatabase(db_path=tmp_path / "dhatri.db")
+    try:
+        firewall = PrivacyFirewall(db)
+        for prompt in (
+            "/ask Repu naa meeting eppudu?",
+            "/ask రేపు నా షెడ్యూల్ ఏంటి?",
+            "/ask Kal mera meeting kab hai?",
+        ):
+            verdict = firewall.inspect(prompt, source="text")
+            assert verdict.blocked is True, f"Expected firewall block for: {prompt}"
+
+        general = firewall.inspect("/ask What is rizz in gen z slang?", source="text")
+        assert general.blocked is False
+    finally:
+        db.close()
+
+
+def test_privacy_firewall_unicode_entities_and_no_greedy_na_false_positive(tmp_path: Path) -> None:
+    from brain.db import BrainDatabase
+    from brain.router import PrivacyFirewall
+
+    db = BrainDatabase(db_path=tmp_path / "dhatri.db")
+    try:
+        db.upsert_fact("నా పేరు", "హార్దిక్", category="personal")
+        db.upsert_fact("keys", "ఇంటి తాళం కప్బోర్డ్‌లో ద్రావణం పక్కన ఉంది", category="personal")
+        firewall = PrivacyFirewall(db)
+
+        assert firewall.inspect("/ask హార్దిక్ గురించి చెప్పు", source="text").blocked is True
+        assert firewall.inspect("/ask తాళం ఎక్కడ?", source="text").blocked is True
+        # Ensure standalone 'నా' no longer false-matches 'నాలుగు' ("four")
+        assert firewall.inspect("/ask నాలుగు వేదాలు ఏమిటి?", source="text").blocked is False
+    finally:
+        db.close()
+
+
+def test_router_uses_search_keywords_for_bilingual_local_read(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    db = BrainDatabase(cfg.db_path)
+    try:
+        db.upsert_fact("dentist_appointment", "Dentist checkup on Friday at 4pm", category="personal")
+        local_clerk = MagicMock()
+        local_clerk.embed.return_value = None
+        local_clerk.extract_intent_and_actions.return_value = ClerkExtraction(
+            route="LOCAL_MEMORY_READ",
+            actions=[],
+            search_keywords="dentist appointment",
+        )
+        local_clerk.answer_local.return_value = "Your dentist checkup is Friday at 4pm."
+        cloud_thinker = MagicMock()
+        router = SplitBrainRouter(cfg, db, local_clerk, cloud_thinker, GoogleSyncClient(cfg))
+
+        res = router.handle_input("నా దంతవైద్యుడి అపాయింట్‌మెంట్ ఎప్పుడు?")
+        assert res.source == "local"
+        local_clerk.embed.assert_called_once_with("dentist appointment")
+        assert res.metadata["memories_retrieved"] >= 1
+    finally:
+        db.close()

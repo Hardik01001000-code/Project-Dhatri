@@ -194,3 +194,75 @@ def test_validate_action_dates_anchors_explicit_times_from_user_text() -> None:
     parsed_rel = datetime.fromisoformat(fixed_rel.trigger_at or "")
     assert (parsed_rel.year, parsed_rel.month, parsed_rel.day) == (2026, 12, 5)
     assert (parsed_rel.hour, parsed_rel.minute) == (10, 20)
+
+    fixed_tenglish = validate_action_dates(
+        ExtractedAction(
+            type="reminder",
+            title="Team sync",
+            content="Team sync",
+            trigger_at="2026-12-05T08:00:00",
+        ),
+        reference_now=ref_now,
+        user_text="Repu 4pm ki team sync pettu bro",
+    )
+    parsed_tenglish = datetime.fromisoformat(fixed_tenglish.trigger_at or "")
+    assert (parsed_tenglish.year, parsed_tenglish.month, parsed_tenglish.day) == (2026, 12, 6)
+    assert (parsed_tenglish.hour, parsed_tenglish.minute) == (16, 0)
+
+    fixed_telugu = validate_action_dates(
+        ExtractedAction(
+            type="reminder",
+            title="Tea break",
+            content="Tea break",
+            trigger_at="2026-12-05T08:00:00",
+        ),
+        reference_now=ref_now,
+        user_text="ఈరోజు 6pm కి reminder pettu",
+    )
+    parsed_telugu = datetime.fromisoformat(fixed_telugu.trigger_at or "")
+    assert (parsed_telugu.year, parsed_telugu.month, parsed_telugu.day) == (2026, 12, 5)
+    assert (parsed_telugu.hour, parsed_telugu.minute) == (18, 0)
+
+    fixed_te_clock = validate_action_dates(
+        ExtractedAction(
+            type="reminder",
+            title="Meeting",
+            content="Meeting",
+            trigger_at="2026-12-05T08:00:00",
+        ),
+        reference_now=ref_now,
+        user_text="Repu 5 gantalaku sayantram meeting pettu",
+    )
+    parsed_te_clock = datetime.fromisoformat(fixed_te_clock.trigger_at or "")
+    assert (parsed_te_clock.year, parsed_te_clock.month, parsed_te_clock.day) == (2026, 12, 6)
+    assert (parsed_te_clock.hour, parsed_te_clock.minute) == (17, 0)
+
+    fixed_hi_clock = validate_action_dates(
+        ExtractedAction(
+            type="reminder",
+            title="Gym",
+            content="Gym",
+            trigger_at="2026-12-05T19:00:00",
+        ),
+        reference_now=ref_now,
+        user_text="Aaj subah 7 baje gym",
+    )
+    parsed_hi_clock = datetime.fromisoformat(fixed_hi_clock.trigger_at or "")
+    assert (parsed_hi_clock.year, parsed_hi_clock.month, parsed_hi_clock.day) == (2026, 12, 5)
+    assert (parsed_hi_clock.hour, parsed_hi_clock.minute) == (7, 0)
+
+
+def test_telugu_unicode_fts5_and_distinct_non_ascii_fact_keys(tmp_path: Path) -> None:
+    db = BrainDatabase(tmp_path / "dhatri.db")
+    try:
+        id1 = db.upsert_fact("నా పేరు", "హార్దిక్", category="personal")
+        id2 = db.upsert_fact("నా ఫోన్", "పిక్సెల్ 9", category="personal")
+        assert id1 != id2
+
+        facts = db.list_facts()
+        assert len(facts) == 2
+
+        hits = db.search_memories("హార్దిక్", top_k=5)
+        assert any(h["content"] == "హార్దిక్" for h in hits)
+    finally:
+        db.close()

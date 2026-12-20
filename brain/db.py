@@ -13,6 +13,7 @@ so expired rows never reach the LLM context.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import sqlite3
 import struct
@@ -28,7 +29,8 @@ except ImportError:  # pragma: no cover - verified during runtime setup
 
 
 DEFAULT_EMBED_DIM = 768
-_FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+# Include Telugu and Devanagari combining vowel marks so FTS5 queries stay whole words.
+_FTS_TOKEN_RE = re.compile(r"(?:[^\W_]|[\u0900-\u097F\u0C00-\u0C7F])+", re.UNICODE)
 
 
 def serialize_embedding(embedding: Sequence[float] | None, dim: int = DEFAULT_EMBED_DIM) -> bytes | None:
@@ -82,8 +84,14 @@ def _build_fts_query(raw_query: str) -> str:
 
 
 def _normalize_fact_key(raw_key: str) -> str:
-    slug = re.sub(r"[^a-z0-9_]+", "_", (raw_key or "").strip().lower()).strip("_")
-    return slug or "fact"
+    cleaned = (raw_key or "").strip().lower()
+    slug = re.sub(r"[^a-z0-9_]+", "_", cleaned).strip("_")
+    if slug:
+        return slug
+    if cleaned:
+        digest = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:10]
+        return f"fact_{digest}"
+    return "fact"
 
 
 class BrainDatabase:
