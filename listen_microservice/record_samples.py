@@ -162,9 +162,11 @@ def play_clip(audio: pyaudio.PyAudio, filename: str) -> None:
 def _positive_prompt(idx: int) -> str:
     if idx <= 10:
         return "Say 'Dhatri' naturally (vary distance & tone)"
-    if idx <= 18:
+    if idx <= 15:
         return "Say 'Hey Dhatri' or 'Dhatri' faster/softer"
-    return "Say 'Dhatri, what time is it?' (phrase-embedded)"
+    if idx <= 20:
+        return "Say 'Dhatri, repu 5pm ki meeting pettu' (Tenglish/Telugu accent)"
+    return "Say 'Dhatri, what time is it?' or 'Dhatri, kal reminder lagao' (mixed)"
 
 
 def main() -> None:

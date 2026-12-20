@@ -24,6 +24,10 @@ class ListenDiagnostics:
     ambient_noise_floor_rms: float = 0.0
     effective_wake_threshold: float = 0.3
     whisper_status: str = "NOT_LOADED"
+    stt_model: str = "base.en"
+    stt_device: str = "cpu"
+    stt_languages: str = "en,te"
+    last_detected_language: str = "en"
     uptime_seconds: float = 0.0
     _started_at: float = field(default_factory=time.monotonic, repr=False)
     _latency_samples: int = field(default=0, repr=False)

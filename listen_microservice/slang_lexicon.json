@@ -1,0 +1,140 @@
+{
+    "hotwords": {
+        "common": [
+            "Dhatri"
+        ],
+        "en_slang": [
+            "rizz",
+            "no cap",
+            "delulu",
+            "sus",
+            "cooked",
+            "aura",
+            "lowkey",
+            "highkey",
+            "brainrot",
+            "sigma",
+            "based",
+            "mid",
+            "bruh",
+            "bro",
+            "fr",
+            "ngl",
+            "tbh",
+            "imo",
+            "idk",
+            "irl",
+            "ghosted",
+            "situationship",
+            "slay",
+            "bet",
+            "vibe",
+            "cringe",
+            "goat",
+            "flex",
+            "gyatt",
+            "skibidi",
+            "fam",
+            "bestie",
+            "gaslight",
+            "unhinged",
+            "simp",
+            "stan",
+            "ratio",
+            "clout",
+            "iykyk"
+        ],
+        "te": [
+            "repu",
+            "eeroju",
+            "ellundi",
+            "udayam",
+            "saayantram",
+            "ratram",
+            "gantalaku",
+            "enti",
+            "cheppu",
+            "pettu",
+            "gurthu",
+            "macha",
+            "mama",
+            "anna",
+            "akka",
+            "ra",
+            "రేపు",
+            "ఈరోజు",
+            "ఎల్లుండి",
+            "గుర్తు"
+        ],
+        "hi": [
+            "kal",
+            "aaj",
+            "parso",
+            "subah",
+            "shaam",
+            "raat",
+            "baje",
+            "yaad",
+            "bhai",
+            "yaar",
+            "कल",
+            "आज",
+            "परसों",
+            "याद"
+        ]
+    },
+    "post_replacements": [
+        {
+            "pattern": "\\bknow cap\\b",
+            "replacement": "no cap"
+        },
+        {
+            "pattern": "\\bno cab\\b",
+            "replacement": "no cap"
+        },
+        {
+            "pattern": "\\bno-cap\\b",
+            "replacement": "no cap"
+        },
+        {
+            "pattern": "\\blow[- ]key\\b",
+            "replacement": "lowkey"
+        },
+        {
+            "pattern": "\\bhigh[- ]key\\b",
+            "replacement": "highkey"
+        },
+        {
+            "pattern": "\\bbrain[- ]rot\\b",
+            "replacement": "brainrot"
+        },
+        {
+            "pattern": "\\bbrain rod\\b",
+            "replacement": "brainrot"
+        },
+        {
+            "pattern": "\\bde[- ]lulu\\b",
+            "replacement": "delulu"
+        },
+        {
+            "pattern": "\\bskipp?i?dy\\b|\\bskippy d\\b",
+            "replacement": "skibidi"
+        },
+        {
+            "pattern": "\\bgyat\\b",
+            "replacement": "gyatt"
+        },
+        {
+            "pattern": "\\bfor real for real\\b",
+            "replacement": "fr fr"
+        },
+        {
+            "pattern": "నో\\s+క్యాప్",
+            "replacement": "no cap"
+        },
+        {
+            "pattern": "नो\\s+कैप",
+            "replacement": "no cap"
+        }
+    ]
+}

@@ -12,7 +12,27 @@ from openwakeword.model import Model
 from scipy.signal import butter, sosfilt, sosfilt_zi
 
 BUILTIN_WAKE_WORD_ALIASES: Dict[str, Tuple[str, ...]] = {
-    "dhatri": ("dhatri", "dhathri", "dhadri", "dadri", "daudry", "dathri"),
+    "dhatri": (
+        "dhatri",
+        "dhathri",
+        "dhadri",
+        "dadri",
+        "daudry",
+        "dathri",
+        "dhatree",
+        "dhathree",
+        "dotri",
+        "ధాత్రి",
+        "దాత్రి",
+        "ధత్రి",
+        "దత్రి",
+        "దాద్రి",
+        "ధాద్రి",
+        "धात्री",
+        "दात्री",
+        "धत्री",
+        "दाद्री",
+    ),
     "alexa": ("alexa",),
     "hey_jarvis": ("hey jarvis", "jarvis"),
     "hey_mycroft": ("hey mycroft", "mycroft"),

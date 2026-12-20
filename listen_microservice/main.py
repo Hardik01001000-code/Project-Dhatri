@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import threading
 import time
 import warnings
 from collections import deque
@@ -50,7 +51,8 @@ MAX_RECORDING_SECONDS = 30.0
 MIN_SPEECH_RMS = 180.0
 
 WAKE_WORD_THRESHOLD = 0.3
-PRE_DETECTION_BUFFER_CHUNKS = 5  # ~400ms rolling pre-buffer at 80ms/chunk
+PRE_DETECTION_BUFFER_CHUNKS = 5  # ~400ms rolling pre-buffer for manual/follow-up capture
+WAKEWORD_PRE_BUFFER_CHUNKS = 2   # ~160ms trimmed tail on wake-word hit to avoid language bias
 
 __all__ = [
     "clean_transcribed_prompt",
@@ -93,13 +95,38 @@ def _await_transcription(
     stream_manager: StreamManager,
     shutdown_event: Any,
     timeout_sec: float,
+    *,
+    transcriber: Any = None,
+    cancel_event: Optional[threading.Event] = None,
+    on_loading: Any = None,
 ) -> tuple[str, bool, bool]:
-    """Wait for transcription future while draining mic stream to avoid overflow."""
+    """Wait for transcription future while draining mic stream and respecting model warmup."""
+    load_wait = float(getattr(transcriber, "load_wait_sec", max(timeout_sec, 25.0)))
     deadline = time.monotonic() + timeout_sec
+    loading_notified = False
+    was_loading = False
     while not future.done():
         if shutdown_event and shutdown_event.is_set():
+            if cancel_event is not None:
+                cancel_event.set()
             return "", False, False
+
+        is_loading = bool(transcriber is not None and getattr(transcriber, "is_loading", False))
+        if is_loading:
+            if not loading_notified:
+                loading_notified = True
+                was_loading = True
+                deadline = max(deadline, time.monotonic() + load_wait)
+                if on_loading is not None:
+                    on_loading()
+        elif was_loading:
+            # Once model finishes warming up, grant a fresh inference timeout window.
+            was_loading = False
+            deadline = time.monotonic() + timeout_sec
+
         if time.monotonic() >= deadline:
+            if cancel_event is not None:
+                cancel_event.set()
             return "", True, True
         stream_manager.drain()
         time.sleep(0.05)
@@ -154,6 +181,11 @@ class _ListenPipeline:
         )
 
         self.barge_in_enabled = bool(options.get("barge_in_enabled", False))
+        self.follow_up_window_sec = max(
+            0.0, float(options.get("follow_up_window_sec", 4.5))
+        )
+        self.manual_trigger_event = options.get("manual_trigger_event")
+        self.follow_up_event = options.get("follow_up_event")
         self.transcription_timeout_sec = float(
             options.get("transcription_timeout_sec", 10.0)
         )
@@ -163,6 +195,9 @@ class _ListenPipeline:
         )
 
         def on_event(msg_type: str, value: str) -> None:
+            if msg_type == "DIAG_REFRESH":
+                self._maybe_emit_diagnostics(force=True)
+                return
             _emit(self.state_queue, msg_type, value)
 
         self.conditioner = AudioConditioner(
@@ -196,14 +231,37 @@ class _ListenPipeline:
             ),
         )
 
+        stt_languages = options.get("stt_languages")
+        if stt_languages is None:
+            stt_languages = ("en", "te")
+
         self.transcriber = Transcriber(
-            model_size=WHISPER_MODEL_SIZE,
+            model_size=str(options.get("stt_model") or WHISPER_MODEL_SIZE),
             models_dir=WHISPER_MODELS_DIR,
             sample_rate=SAMPLE_RATE,
             timeout_sec=self.transcription_timeout_sec,
             wake_word_aliases=self.detector.get_wake_word_aliases(),
             initial_prompt=f"{self.detector.active_model_name.replace('_', ' ').title()}.",
             event_callback=on_event,
+            stt_profile=str(options.get("stt_profile", "auto")),
+            stt_languages=stt_languages,
+            stt_device=str(options.get("stt_device", "auto")),
+            stt_compute_type=str(options.get("stt_compute_type", "int8")),
+            stt_vram_min_turbo_mb=int(options.get("stt_vram_min_turbo_mb", 1900)),
+            stt_vram_min_small_mb=int(options.get("stt_vram_min_small_mb", 850)),
+            stt_multilingual_per_segment=bool(
+                options.get("stt_multilingual_per_segment", True)
+            ),
+            stt_without_timestamps=bool(
+                options.get("stt_without_timestamps", True)
+            ),
+            stt_slang_hotwords_enabled=bool(
+                options.get("stt_slang_hotwords_enabled", True)
+            ),
+            stt_custom_hotwords=options.get("stt_custom_hotwords") or (),
+        )
+        self.diagnostics.stt_languages = ",".join(
+            getattr(self.transcriber, "languages", tuple(stt_languages))
         )
         self.transcriber.load_model_async()
 
@@ -222,6 +280,8 @@ class _ListenPipeline:
 
         self.pre_buffer: Deque[bytes] = deque(maxlen=PRE_DETECTION_BUFFER_CHUNKS)
         self.state = "WAKEWORD"
+        self._trigger_source = "wakeword"
+        self._follow_up_speech_emitted = False
         self._was_muted = False
         self._last_diag_emit = time.monotonic()
 
@@ -229,9 +289,9 @@ class _ListenPipeline:
         self.state = new_state
         _emit(self.state_queue, "STATE", new_state)
 
-    def _maybe_emit_diagnostics(self) -> None:
+    def _maybe_emit_diagnostics(self, *, force: bool = False) -> None:
         now = time.monotonic()
-        if (now - self._last_diag_emit) < 5.0:
+        if not force and (now - self._last_diag_emit) < 5.0:
             return
         self._last_diag_emit = now
         self.diagnostics.active_device_name = self.stream_manager.active_name
@@ -239,7 +299,38 @@ class _ListenPipeline:
         self.diagnostics.ambient_noise_floor_rms = self.recorder.ambient_noise_floor
         self.diagnostics.effective_wake_threshold = self.detector.effective_threshold
         self.diagnostics.whisper_status = self.transcriber.status.value
+        self.diagnostics.stt_model = getattr(
+            self.transcriber, "active_model_size", WHISPER_MODEL_SIZE
+        )
+        self.diagnostics.stt_device = getattr(self.transcriber, "active_device", "cpu")
+        self.diagnostics.stt_languages = ",".join(
+            getattr(self.transcriber, "languages", ("en", "te"))
+        )
+        self.diagnostics.last_detected_language = getattr(
+            self.transcriber, "last_detected_language", "en"
+        )
         _emit(self.state_queue, "DIAG", self.diagnostics.to_dict())
+
+    def _start_capture(
+        self,
+        source: str,
+        pre_chunks: list[bytes],
+        *,
+        wait_override: Optional[float] = None,
+        grace_frames: int = 5,
+    ) -> None:
+        self._trigger_source = source
+        self._follow_up_speech_emitted = source != "follow_up"
+        self._emit_state("FOLLOW_UP" if source == "follow_up" else "RECORDING")
+        try:
+            self.recorder.start_recording(
+                pre_chunks,
+                wait_for_speech_override=wait_override,
+                grace_frames=grace_frames,
+            )
+        except TypeError:
+            self.recorder.start_recording(pre_chunks)
+        self.pre_buffer.clear()
 
     def _step_wakeword(self) -> bool:
         """Process one 80ms frame in WAKEWORD state. Returns False if stream died."""
@@ -259,6 +350,32 @@ class _ListenPipeline:
                 self.pre_buffer,
             )
             self._was_muted = False
+
+        if self.manual_trigger_event is not None and self.manual_trigger_event.is_set():
+            self.manual_trigger_event.clear()
+            if self.follow_up_event is not None:
+                self.follow_up_event.clear()
+            print("\n*** Manual Push-to-Talk Triggered ***", flush=True)
+            self._start_capture("manual", list(self.pre_buffer), grace_frames=0)
+            return True
+
+        if (
+            self.follow_up_event is not None
+            and self.follow_up_event.is_set()
+            and self.follow_up_window_sec > 0.0
+        ):
+            self.follow_up_event.clear()
+            print(
+                f"\n[Dhatri Listen] Follow-up window open ({self.follow_up_window_sec:.1f}s)...",
+                flush=True,
+            )
+            self._start_capture(
+                "follow_up",
+                [],
+                wait_override=self.follow_up_window_sec,
+                grace_frames=0,
+            )
+            return True
 
         chunk = self.stream_manager.read_chunk(CHUNK_SIZE)
         if chunk is None:
@@ -282,15 +399,14 @@ class _ListenPipeline:
             self.diagnostics.wake_word_triggers += 1
             print(f"\n*** Wake Word Detected! ({mdl}: {score:.2f}) ***")
             print("Listening to your command...", flush=True)
-            self._emit_state("RECORDING")
-            self.recorder.start_recording(list(self.pre_buffer))
-            self.pre_buffer.clear()
+            trimmed_pre = list(self.pre_buffer)[-WAKEWORD_PRE_BUFFER_CHUNKS:]
+            self._start_capture("wakeword", trimmed_pre, grace_frames=5)
         else:
             self._maybe_emit_diagnostics()
         return True
 
     def _step_recording(self) -> bool:
-        """Process one 30ms frame in RECORDING state. Returns False if stream died."""
+        """Process one 30ms frame in RECORDING/FOLLOW_UP state. Returns False if stream died."""
         if self.mute_event and self.mute_event.is_set() and not self.barge_in_enabled:
             self.recorder.abort()
             self.detector.start_cooldown()
@@ -304,6 +420,16 @@ class _ListenPipeline:
             self._emit_state("WAKEWORD")
             return True
 
+        if (
+            self._trigger_source == "follow_up"
+            and self.manual_trigger_event is not None
+            and self.manual_trigger_event.is_set()
+        ):
+            self.manual_trigger_event.clear()
+            self._trigger_source = "manual"
+            self._follow_up_speech_emitted = True
+            self._emit_state("RECORDING")
+
         chunk = self.stream_manager.read_chunk(VAD_CHUNK_SIZE)
         if chunk is None:
             return False
@@ -313,30 +439,49 @@ class _ListenPipeline:
         status, rms = self.recorder.feed_chunk(chunk, conditioned)
         _emit(self.state_queue, "RMS", rms)
 
+        if (
+            self._trigger_source == "follow_up"
+            and not self._follow_up_speech_emitted
+            and getattr(self.recorder, "has_started_speaking", False)
+        ):
+            self._follow_up_speech_emitted = True
+            self._emit_state("RECORDING")
+
         if status != RecordingStatus.RECORDING:
             self._finish_recording()
         return True
 
     def _finish_recording(self) -> None:
+        is_follow_up = self._trigger_source == "follow_up"
         chunks, discard_reason, duration_sec = self.recorder.finalize()
         if discard_reason:
-            print(f"[Dhatri Listen] {discard_reason}", flush=True)
-            self.diagnostics.false_triggers += 1
-            warn_boost = self.detector.record_outcome(was_empty=True)
-            if warn_boost:
-                _emit(self.state_queue, "WARN", warn_boost)
+            if not is_follow_up:
+                print(f"[Dhatri Listen] {discard_reason}", flush=True)
+                self.diagnostics.false_triggers += 1
+                warn_boost = self.detector.record_outcome(was_empty=True)
+                if warn_boost:
+                    _emit(self.state_queue, "WARN", warn_boost)
+            else:
+                print("[Dhatri Listen] Follow-up window closed (no speech).", flush=True)
             self._reset_to_wakeword()
             return
 
         print(f"Processing command (recorded {duration_sec:.1f}s)...", flush=True)
         self._emit_state("PROCESSING")
         started = time.monotonic()
-        future = self.transcriber.start_transcription(chunks)
+        cancel_ev = threading.Event()
+        try:
+            future = self.transcriber.start_transcription(chunks, cancel_event=cancel_ev)
+        except TypeError:
+            future = self.transcriber.start_transcription(chunks)
         text, was_err, timed_out = _await_transcription(
             future,
             self.stream_manager,
             self.shutdown_event,
             self.transcription_timeout_sec,
+            transcriber=self.transcriber,
+            cancel_event=cancel_ev,
+            on_loading=lambda: self._emit_state("STT_LOADING"),
         )
         latency_ms = (time.monotonic() - started) * 1000.0
 
@@ -354,7 +499,7 @@ class _ListenPipeline:
         if text:
             self.detector.record_outcome(was_empty=False)
             _emit(self.state_queue, "TEXT", text)
-        else:
+        elif not is_follow_up:
             self.diagnostics.false_triggers += 1
             warn_boost = self.detector.record_outcome(was_empty=True)
             if warn_boost:
@@ -370,6 +515,8 @@ class _ListenPipeline:
         self._reset_to_wakeword()
 
     def _reset_to_wakeword(self) -> None:
+        self._trigger_source = "wakeword"
+        self._follow_up_speech_emitted = False
         self.detector.start_cooldown()
         self.detector.flush()
         self.stream_manager.drain()
@@ -394,7 +541,7 @@ class _ListenPipeline:
                 if self.state == "WAKEWORD":
                     if not self._step_wakeword():
                         break
-                elif self.state == "RECORDING":
+                elif self.state in ("RECORDING", "FOLLOW_UP"):
                     if not self._step_recording():
                         break
         except KeyboardInterrupt:

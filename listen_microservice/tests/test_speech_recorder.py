@@ -80,6 +80,51 @@ class TestSpeechRecorder(unittest.TestCase):
         self.assertIsNotNone(reason)
         self.assertIn("noise floor", reason)
 
+    def test_finalize_trims_excess_trailing_silence(self):
+        # 5 grace + 2 speech + 40 silence frames (1.2s trailing silence)
+        flags = [False] * 5 + [True, True] + [False] * 40
+        rec = SpeechRecorder(
+            silence_threshold=1.0,
+            wait_for_speech_threshold=1.5,
+            min_speech_rms=100.0,
+            adaptive_noise_floor=False,
+            trailing_silence_keep_sec=0.25,
+            vad_instance=_StubVad(flags),
+        )
+        rec.start_recording([np.full(480, 300, dtype=np.int16).tobytes()])
+        loud = np.full(480, 500, dtype=np.int16)
+        quiet = np.full(480, 20, dtype=np.int16)
+        for idx in range(len(flags)):
+            arr = loud if (5 <= idx <= 6) else quiet
+            status, _ = rec.feed_chunk(arr.tobytes(), arr)
+            if status != RecordingStatus.RECORDING:
+                break
+
+        chunks, reason, _ = rec.finalize()
+        self.assertIsNone(reason)
+        # 1 pre + 5 grace + 2 speech + 8 trailing keep frames = 16 chunks (far below 40+)
+        self.assertLessEqual(len(chunks), 18)
+
+    def test_soft_speech_vad_hysteresis_keeps_quiet_voice(self):
+        # Ambient ~30 RMS; hard floor 120; soft floor 90. Sustained 105 RMS speech must register.
+        flags = [False] * 5 + [True] * 5 + [False] * 10
+        rec = SpeechRecorder(
+            silence_threshold=0.2,
+            wait_for_speech_threshold=0.5,
+            min_speech_rms=120.0,
+            adaptive_noise_floor=True,
+            vad_instance=_StubVad(flags),
+        )
+        for _ in range(15):
+            rec.update_noise_floor(30.0)
+        rec.start_recording([])
+        soft = np.full(480, 105, dtype=np.int16)
+        quiet = np.full(480, 20, dtype=np.int16)
+        for idx in range(len(flags)):
+            arr = soft if (5 <= idx < 10) else quiet
+            rec.feed_chunk(arr.tobytes(), arr)
+        self.assertTrue(rec.has_started_speaking)
+
 
 if __name__ == "__main__":
     unittest.main()

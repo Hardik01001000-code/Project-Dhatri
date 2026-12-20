@@ -14,8 +14,9 @@ The Listen Microservice continuously monitors a physical microphone for the conf
 - **🛡️ Self-Healing Audio Pipeline** — Name + HostAPI mic resolution, virtual/loopback device exclusion (`CABLE Output`, `WO Mic`), flatline startup probe, stream health checks, and exponential-backoff reconnection
 - **🎛️ 80Hz High-Pass DC Conditioning** — Stateful Butterworth DC-blocker (`AudioConditioner`) strips hardware DC bias & rumble before OpenWakeWord, RMS metering, and WebRTC VAD
 - **🗣️ Hardened Wake Word Engine** — Multi-frame `patience` gating, optional Silero VAD gate, fast zero-flush (avoids `owwModel.reset()` CPU stalls & 400ms blind spots), cooldown lockout, and phantom-trigger auto-raise
-- **⚡ Non-Blocking STT** — Faster-Whisper `base.en` (`int8` CPU) executed in a timeout-guarded background executor while continuously draining the mic stream
-- **🧹 Anti-Hallucination & Cleanup** — Language probability check, repetition detection, dynamic wake-word prefix stripping (`clean_transcribed_prompt`), and `MISSED` feedback on empty long utterances
+- **⚡ Non-Blocking Multilingual STT** — VRAM-aware Faster-Whisper (`large-v3-turbo` / `small` on CUDA `int8` with `base.en` CPU fallback) executed in a timeout-guarded background executor while continuously draining the mic stream
+- **🌐 Multilingual + Gen-Z Slang** — Supports English, Telugu, Tenglish code-switching, optional Hindi, and curated slang hotwords (`slang_lexicon.json`)
+- **🧹 Anti-Hallucination & Cleanup** — Language probability check, Unicode repetition detection, dynamic wake-word prefix stripping (`clean_transcribed_prompt`), and `MISSED` feedback on empty long utterances
 
 ---
 
@@ -123,6 +124,15 @@ python -m unittest discover -s listen_microservice/tests -v
 | `enable_dc_blocker` | `true` | Enable 80Hz high-pass DC conditioning |
 | `barge_in_enabled` | `false` | Allow wake-word interruption during TTS playback (best with headphones/AEC) |
 | `transcription_timeout_sec` | `10.0` | Timeout for Faster-Whisper inference |
+| `stt_profile` | `"auto"` | `"auto"` (VRAM-gated CUDA), `"turbo_gpu"`, `"balanced_gpu"`, or `"cpu_fast"` |
+| `stt_languages` | `["en", "te"]` | Recognized languages (`"en"`, `"te"`, optional `"hi"`) |
+| `stt_slang_hotwords_enabled` | `true` | Inject `slang_lexicon.json` + custom hotwords and style prompt |
+
+### Pre-Cache Multilingual Models (One-Time Online Setup)
+
+```bash
+.\venv\Scripts\python.exe listen_microservice/download_models.py
+```
 
 ---
 
