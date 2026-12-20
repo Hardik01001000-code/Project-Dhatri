@@ -14,10 +14,8 @@ soundfile
 imageio-ffmpeg
 fastapi
 uvicorn
-sse-starlette
 ultralytics
 httpx
-chromadb
 requests
 ftfy
 wcwidth
