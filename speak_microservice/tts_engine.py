@@ -50,7 +50,7 @@ _CLAUSE_SPLIT_RE = re.compile(r"(?<=,)\s+")
 
 @contextlib.contextmanager
 def _scoped_ffmpeg_subprocess():
-    """Temporarily route `subprocess.run(['ffmpeg', ...])` to imageio-ffmpeg during se_extractor."""
+    """Temporarily route `subprocess.run(['ffmpeg', ...])` and pydub to imageio-ffmpeg during se_extractor."""
     try:
         import imageio_ffmpeg
 
@@ -60,6 +60,17 @@ def _scoped_ffmpeg_subprocess():
         return
 
     original_run = subprocess.run
+    pydub_audio_segment = None
+    original_converter = None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            from pydub import AudioSegment as pydub_audio_segment
+
+        original_converter = pydub_audio_segment.converter
+        pydub_audio_segment.converter = ffmpeg_exe
+    except Exception:
+        pydub_audio_segment = None
 
     def _patched_run(*args, **kwargs):
         if args and isinstance(args[0], (list, tuple)) and args[0] and args[0][0] == "ffmpeg":
@@ -73,6 +84,8 @@ def _scoped_ffmpeg_subprocess():
         yield
     finally:
         subprocess.run = original_run
+        if pydub_audio_segment is not None:
+            pydub_audio_segment.converter = original_converter
 
 
 def _cosine_similarity(a: Any, b: Any) -> float:
@@ -327,9 +340,9 @@ class TTSEngine:
         os.makedirs(target_dir, exist_ok=True)
 
         try:
-            from openvoice import se_extractor
-
             with _scoped_ffmpeg_subprocess():
+                from openvoice import se_extractor
+
                 target_se, _ = se_extractor.get_se(
                     ref_audio_path, conv, target_dir=target_dir, vad=True
                 )
