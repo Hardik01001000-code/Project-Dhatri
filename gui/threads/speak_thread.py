@@ -225,6 +225,9 @@ class SpeakThread(QThread):
             with ML_IMPORT_LOCK:
                 preimport_base_ml()
                 ensure_transformers_ready()
+                from speak_microservice.english_g2p import install_english_only_melo_stubs
+
+                install_english_only_melo_stubs()
                 from melo.api import TTS  # noqa: F401
                 from openvoice.api import ToneColorConverter  # noqa: F401
                 from speak_microservice.tts_engine import TTSEngine

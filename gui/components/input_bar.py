@@ -185,6 +185,20 @@ class InputBar(QWidget):
                 f"background: rgba(245, 158, 11, 0.20); color: {COLOR_SECONDARY}; font-size: 14px; padding: 0px; }}"
             )
             self.mic_btn.setToolTip("Capturing speech...")
+        elif state == "FOLLOW_UP":
+            self.mic_btn.setText("◎")
+            self.mic_btn.setStyleSheet(
+                f"QPushButton {{ border-radius: 18px; border: 1px solid {COLOR_SUCCESS}; "
+                f"background: rgba(52, 211, 153, 0.14); color: {COLOR_SUCCESS}; font-size: 14px; padding: 0px; }}"
+            )
+            self.mic_btn.setToolTip("Listening for a follow-up (no wake word needed)...")
+        elif state == "STT_LOADING":
+            self.mic_btn.setText("…")
+            self.mic_btn.setStyleSheet(
+                f"QPushButton {{ border-radius: 18px; border: 1px solid {COLOR_SECONDARY}; "
+                f"background: rgba(245, 158, 11, 0.14); color: {COLOR_SECONDARY}; font-size: 14px; padding: 0px; }}"
+            )
+            self.mic_btn.setToolTip("Warming up speech recognition model...")
         elif state == "PROCESSING":
             self.mic_btn.setText("⚡")
             self.mic_btn.setStyleSheet(
@@ -205,7 +219,9 @@ class InputBar(QWidget):
                 f"QPushButton {{ border-radius: 18px; border: 1px solid rgba(56, 189, 248, 0.55); "
                 f"background: rgba(56, 189, 248, 0.14); color: {COLOR_PRIMARY}; font-size: 14px; padding: 0px; }}"
             )
-            self.mic_btn.setToolTip("Armed — listening for wake word 'Dhatri'")
+            self.mic_btn.setToolTip(
+                "Armed — say 'Dhatri' or press Ctrl+Shift+Space to talk now"
+            )
         elif state in ("MIC_ERROR", "RECOVERING"):
             self.mic_btn.setText("!")
             self.mic_btn.setStyleSheet(

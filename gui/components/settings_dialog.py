@@ -365,6 +365,128 @@ class SettingsDialog(QDialog):
         self.barge_in_check.setChecked(config.get("audio", "barge_in_enabled", False))
         vbox.addWidget(self.barge_in_check)
 
+        # Multilingual STT Profile & Language Pair Row
+        stt_row = QHBoxLayout()
+        stt_row.setSpacing(10)
+
+        models_dir = os.path.abspath(
+            os.path.join(
+                os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                "listen_microservice",
+                "models",
+            )
+        )
+        try:
+            from listen_microservice.transcriber import is_whisper_model_cached
+
+            def _cache_tag(model_name: str) -> str:
+                return " [Cached]" if is_whisper_model_cached(model_name, models_dir) else " [Download Needed]"
+        except Exception:
+            def _cache_tag(_model_name: str) -> str:
+                return ""
+
+        stt_prof_col = QVBoxLayout()
+        stt_prof_col.addWidget(QLabel("<b>Speech Recognition Engine:</b>"))
+        self.stt_profile_combo = QComboBox()
+        for label, val in [
+            ("Auto (VRAM-Safe GPU)", "auto"),
+            (f"Max Telugu & Slang (turbo GPU){_cache_tag('large-v3-turbo')}", "turbo_gpu"),
+            (f"Balanced Multilingual (small GPU){_cache_tag('small')}", "balanced_gpu"),
+            (f"Fast English Only (base.en CPU){_cache_tag('base.en')}", "cpu_fast"),
+        ]:
+            self.stt_profile_combo.addItem(label, val)
+        saved_stt_prof = str(config.get("audio", "stt_profile", "auto") or "auto")
+        sp_idx = self.stt_profile_combo.findData(saved_stt_prof)
+        if sp_idx >= 0:
+            self.stt_profile_combo.setCurrentIndex(sp_idx)
+        stt_prof_col.addWidget(self.stt_profile_combo)
+        stt_row.addLayout(stt_prof_col, stretch=1)
+
+        stt_lang_col = QVBoxLayout()
+        stt_lang_col.addWidget(QLabel("<b>Recognized Languages:</b>"))
+        self.stt_lang_combo = QComboBox()
+        for label, val in [
+            ("English + Telugu (Recommended)", ("en", "te")),
+            ("English + Telugu + Hindi", ("en", "te", "hi")),
+            ("English + Hindi", ("en", "hi")),
+            ("English Only", ("en",)),
+        ]:
+            self.stt_lang_combo.addItem(label, list(val))
+        raw_langs = config.get("audio", "stt_languages", ["en", "te"]) or ["en", "te"]
+        norm_langs = [str(c).strip().lower() for c in raw_langs if str(c).strip()]
+        if "hi" in norm_langs and "te" in norm_langs:
+            target_langs = ["en", "te", "hi"]
+        elif "hi" in norm_langs and "te" not in norm_langs:
+            target_langs = ["en", "hi"]
+        elif "te" in norm_langs:
+            target_langs = ["en", "te"]
+        elif norm_langs == ["en"]:
+            target_langs = ["en"]
+        else:
+            target_langs = ["en", "te"]
+        sl_idx = self.stt_lang_combo.findData(target_langs)
+        if sl_idx >= 0:
+            self.stt_lang_combo.setCurrentIndex(sl_idx)
+        stt_lang_col.addWidget(self.stt_lang_combo)
+        stt_row.addLayout(stt_lang_col, stretch=1)
+        vbox.addLayout(stt_row)
+
+        # Wake-Word Silero VAD Gate & Follow-Up Window Row
+        vad_fu_row = QHBoxLayout()
+        vad_fu_row.setSpacing(12)
+
+        ww_vad_col = QVBoxLayout()
+        ww_vad_val = float(config.get("audio", "wake_word_vad_threshold", 0.25))
+        self.ww_vad_lbl = QLabel(
+            f"<b>Wake Silero VAD Gate:</b> {ww_vad_val:.2f} (0=Off)"
+        )
+        ww_vad_col.addWidget(self.ww_vad_lbl)
+        self.ww_vad_slider = QSlider(Qt.Orientation.Horizontal)
+        self.ww_vad_slider.setRange(0, 60)
+        self.ww_vad_slider.setValue(int(round(ww_vad_val * 100)))
+        self.ww_vad_slider.valueChanged.connect(
+            lambda v: self.ww_vad_lbl.setText(
+                f"<b>Wake Silero VAD Gate:</b> {v/100.0:.2f} (0=Off)"
+            )
+        )
+        ww_vad_col.addWidget(self.ww_vad_slider)
+        vad_fu_row.addLayout(ww_vad_col, stretch=1)
+
+        fu_col = QVBoxLayout()
+        fu_val = float(config.get("audio", "follow_up_window_sec", 4.5))
+        self.follow_up_lbl = QLabel(
+            f"<b>Follow-Up Listen Window:</b> {fu_val:.1f}s (0=Off)"
+        )
+        fu_col.addWidget(self.follow_up_lbl)
+        self.follow_up_slider = QSlider(Qt.Orientation.Horizontal)
+        self.follow_up_slider.setRange(0, 80)  # 0.0s to 8.0s
+        self.follow_up_slider.setValue(int(round(fu_val * 10)))
+        self.follow_up_slider.valueChanged.connect(
+            lambda v: self.follow_up_lbl.setText(
+                f"<b>Follow-Up Listen Window:</b> {v/10.0:.1f}s (0=Off)"
+            )
+        )
+        fu_col.addWidget(self.follow_up_slider)
+        vad_fu_row.addLayout(fu_col, stretch=1)
+        vbox.addLayout(vad_fu_row)
+
+        self.stt_slang_check = QCheckBox(
+            "Boost Gen-Z / Internet Slang & Tenglish Vocabulary (Hotwords + Prompt)"
+        )
+        self.stt_slang_check.setChecked(
+            bool(config.get("audio", "stt_slang_hotwords_enabled", True))
+        )
+        vbox.addWidget(self.stt_slang_check)
+
+        self.stt_hotwords_edit = QLineEdit()
+        self.stt_hotwords_edit.setPlaceholderText(
+            "Optional extra slang/names (comma-separated, e.g. Hardik, macha, cooked)"
+        )
+        saved_hotwords = config.get("audio", "stt_custom_hotwords", []) or []
+        if isinstance(saved_hotwords, list) and saved_hotwords:
+            self.stt_hotwords_edit.setText(", ".join(str(x) for x in saved_hotwords))
+        vbox.addWidget(self.stt_hotwords_edit)
+
         vbox.addStretch(1)
         return tab
 
@@ -875,6 +997,7 @@ class SettingsDialog(QDialog):
         
         shortcuts = [
             ("Ctrl + Space", "Toggle microphone wake word listening"),
+            ("Ctrl + Shift + Space", "Push-to-Talk (skip wake word, listen now)"),
             ("Ctrl + Shift + V", "Toggle live camera Vision HUD"),
             ("Ctrl + M", "Toggle voice output mute"),
             ("Escape", "Instantly interrupt / stop voice speech"),
@@ -948,6 +1071,7 @@ class SettingsDialog(QDialog):
         if reply == QMessageBox.StandardButton.Yes:
             config.config = json.loads(json.dumps(DEFAULT_CONFIG))
             config.save()
+            self.settings_applied.emit(config.config)
             self.accept()
 
     def _save_and_apply(self):
@@ -979,9 +1103,18 @@ class SettingsDialog(QDialog):
             out_name = None
             out_host = None
         ww_thresh = self.ww_slider.value() / 100.0
+        ww_vad_thresh = self.ww_vad_slider.value() / 100.0
+        follow_up_sec = self.follow_up_slider.value() / 10.0
         silence_thresh = self.silence_slider.value() / 10.0
         ww_model = self.ww_model_combo.currentData() or "dhatri.onnx"
         barge_in = self.barge_in_check.isChecked()
+        stt_profile = self.stt_profile_combo.currentData() or "auto"
+        stt_languages = list(self.stt_lang_combo.currentData() or ["en", "te"])
+        stt_slang_enabled = self.stt_slang_check.isChecked()
+        raw_hw = self.stt_hotwords_edit.text().strip()
+        stt_custom_hotwords = [
+            tok.strip() for tok in raw_hw.split(",") if tok.strip()
+        ] if raw_hw else []
 
         config.update_section("audio", {
             "input_device_index": in_dev,
@@ -991,9 +1124,15 @@ class SettingsDialog(QDialog):
             "output_device_name": out_name,
             "output_device_host_api": out_host,
             "wake_word_threshold": ww_thresh,
+            "wake_word_vad_threshold": ww_vad_thresh,
             "silence_threshold": silence_thresh,
             "wake_word_model": ww_model,
             "barge_in_enabled": barge_in,
+            "follow_up_window_sec": follow_up_sec,
+            "stt_profile": stt_profile,
+            "stt_languages": stt_languages,
+            "stt_slang_hotwords_enabled": stt_slang_enabled,
+            "stt_custom_hotwords": stt_custom_hotwords,
         })
 
         # Voice

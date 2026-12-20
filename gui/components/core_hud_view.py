@@ -522,14 +522,21 @@ class CoreHudView(QWidget):
         )
 
         l_state_u = (listen_state or "STANDBY").upper()
-        l_dot, _, l_spark = self._sub_rows["listen"]
-        l_active = l_state_u in ("WAKEWORD", "RECORDING", "PROCESSING")
+        l_dot, l_lbl, l_spark = self._sub_rows["listen"]
+        l_active = l_state_u in ("WAKEWORD", "RECORDING", "PROCESSING", "FOLLOW_UP", "STT_LOADING")
         l_col = COLOR_PRIMARY if l_active else COLOR_TEXT_MUTED
         l_dot.setStyleSheet(f"color: {l_col}; font-size: 8px;")
+        stt_model = str(listen_diag.get("stt_model") or config.get("audio", "stt_profile", "auto"))
+        stt_dev = str(listen_diag.get("stt_device") or "auto").upper()
+        stt_langs = str(
+            listen_diag.get("stt_languages")
+            or ",".join(config.get("audio", "stt_languages", ["en", "te"]) or ["en", "te"])
+        ).upper()
+        l_lbl.setText(f"{stt_model} ({stt_dev}) [{stt_langs}]")
         noise_rms = float(listen_diag.get("ambient_noise_floor_rms") or 40.0)
         l_spark.push_sample(min(1.0, max(0.15, noise_rms / 450.0)), l_col)
         self.standby_listen_lbl.setText(
-            f"AUDIO // {l_state_u} · NOISE {noise_rms:.0f} RMS"
+            f"AUDIO // {l_state_u} · {stt_model.upper()} ({stt_dev}) [{stt_langs}] · NOISE {noise_rms:.0f} RMS"
         )
 
         s_muted = bool(speak_diag.get("is_muted", False))

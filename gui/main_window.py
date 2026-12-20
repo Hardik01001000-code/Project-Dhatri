@@ -125,6 +125,10 @@ class MainWindow(QMainWindow):
         self._active_brain_req_id = 0
         self._brain_busy = False
         self._barge_in_enabled = bool(config.get("audio", "barge_in_enabled", False))
+        self._follow_up_window_sec = max(
+            0.0, float(config.get("audio", "follow_up_window_sec", 4.5))
+        )
+        self._pending_follow_up = False
         self._last_faces_sig: list[tuple[str, int]] | None = None
 
         self._echo_unmute_timer = QTimer(self)
@@ -167,6 +171,7 @@ class MainWindow(QMainWindow):
     def _setup_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+Shift+V"), self, activated=lambda: self.header_bar.vision_btn.toggle())
         QShortcut(QKeySequence("Ctrl+Space"), self, activated=lambda: self.header_bar.listen_btn.toggle())
+        QShortcut(QKeySequence("Ctrl+Shift+Space"), self, activated=self.trigger_push_to_talk)
         QShortcut(QKeySequence("Ctrl+M"), self, activated=lambda: self.header_bar.mute_btn.toggle())
         QShortcut(QKeySequence("Ctrl+L"), self, activated=self.handle_clear_chat)
         QShortcut(QKeySequence("Ctrl+,"), self, activated=self.show_settings)
@@ -454,6 +459,9 @@ class MainWindow(QMainWindow):
 
     def start_listen(self) -> None:
         self._barge_in_enabled = bool(config.get("audio", "barge_in_enabled", False))
+        self._follow_up_window_sec = max(
+            0.0, float(config.get("audio", "follow_up_window_sec", 4.5))
+        )
         self.listen_thread = ListenThread()
         self.listen_thread.state_signal.connect(self.handle_listen_state)
         self.listen_thread.rms_signal.connect(self.handle_listen_rms)
@@ -464,8 +472,20 @@ class MainWindow(QMainWindow):
         self.listen_thread.start()
         self._sync_echo_mute()
 
+    def trigger_push_to_talk(self) -> None:
+        """Immediately arm speech capture via Ctrl+Shift+Space without wake word."""
+        if not self.listen_thread or not self.listen_thread.isRunning():
+            self.header_bar.listen_btn.setChecked(True)
+            return
+        if self._is_ai_busy():
+            self.handle_interrupt()
+        if hasattr(self.listen_thread, "trigger_listen"):
+            self.listen_thread.trigger_listen()
+        self.chat_view.add_system_notice("Push-to-Talk active — speak now...", "◉")
+
     def stop_listen(self) -> None:
         self._echo_unmute_timer.stop()
+        self._pending_follow_up = False
         self.current_listen_state = "STANDBY"
         self.header_bar.set_echo_gated(False)
         self.header_bar.update_state("STANDBY")
@@ -504,6 +524,23 @@ class MainWindow(QMainWindow):
             self.core_hud.update_ai_state(state)
             self.input_bar.set_ai_busy(self._is_ai_busy())
             self.chat_view.add_system_notice("Wake word recognized — capturing speech...", "◉")
+            return
+
+        if upper_state == "FOLLOW_UP":
+            self.header_bar.update_state("WAKEWORD")
+            self.core_hud.update_ai_state("WAKEWORD", "Listening for follow-up...")
+            self.chat_view.add_system_notice(
+                "Listening for a follow-up — speak anytime...", "◎"
+            )
+            return
+
+        if upper_state == "STT_LOADING":
+            self.header_bar.update_state("PROCESSING")
+            self.core_hud.update_ai_state("PROCESSING", "Warming up speech engine...")
+            self.chat_view.show_thinking()
+            self.chat_view.add_system_notice(
+                "Warming up speech engine — transcribing shortly...", "◈"
+            )
             return
 
         if upper_state == "PROCESSING":
@@ -546,6 +583,7 @@ class MainWindow(QMainWindow):
             return
 
         if self.input_bar.is_auto_send_enabled():
+            self._pending_follow_up = self._follow_up_window_sec > 0.0
             self.handle_user_prompt(text)
         else:
             self.input_bar.set_input_text(text)
@@ -591,6 +629,10 @@ class MainWindow(QMainWindow):
         if self.listen_thread and not self._should_echo_mute_mic():
             self.listen_thread.set_echo_mute(False)
             self.header_bar.set_echo_gated(False)
+            if self._pending_follow_up and self._follow_up_window_sec > 0.0:
+                self._pending_follow_up = False
+                if hasattr(self.listen_thread, "trigger_follow_up"):
+                    self.listen_thread.trigger_follow_up()
 
     def toggle_mute(self, checked: bool) -> None:
         self.speak_thread.set_muted(checked)
@@ -632,6 +674,7 @@ class MainWindow(QMainWindow):
     def handle_interrupt(self) -> None:
         interrupted = False
         self._brain_busy = False
+        self._pending_follow_up = False
         if self.brain_thread:
             self._active_brain_req_id = self.brain_thread.cancel_current() + 1
         if self.speak_thread:
@@ -713,6 +756,14 @@ class MainWindow(QMainWindow):
             self.input_bar.update_audio_state(self.current_listen_state)
             self.input_bar.set_ai_busy(False)
             self.core_hud.update_ai_state(self.current_listen_state)
+            if (
+                self._pending_follow_up
+                and self._follow_up_window_sec > 0.0
+                and self.listen_thread
+                and not self.listen_thread.mute_event.is_set()
+                and not self._echo_unmute_timer.isActive()
+            ):
+                self._echo_unmute_timer.start()
         self._sync_echo_mute()
 
     @pyqtSlot(int)
@@ -726,6 +777,14 @@ class MainWindow(QMainWindow):
             self.input_bar.update_audio_state(self.current_listen_state)
             self.input_bar.set_ai_busy(False)
             self.core_hud.update_ai_state(self.current_listen_state)
+            if (
+                self._pending_follow_up
+                and self._follow_up_window_sec > 0.0
+                and self.listen_thread
+                and not self.listen_thread.mute_event.is_set()
+                and not self._echo_unmute_timer.isActive()
+            ):
+                self._echo_unmute_timer.start()
         self._sync_echo_mute()
 
     @pyqtSlot(int, str)
@@ -733,6 +792,7 @@ class MainWindow(QMainWindow):
         if req_id != 0 and req_id != self._active_brain_req_id:
             return
         self._brain_busy = False
+        self._pending_follow_up = False
         self.chat_view.discard_ai_stream()
         self.chat_view.hide_thinking()
         self.chat_view.add_system_notice(f"Brain: {error_msg}", "!")
@@ -762,6 +822,7 @@ class MainWindow(QMainWindow):
     def handle_clear_chat(self) -> None:
         self.chat_view.clear_chat()
         self._brain_busy = False
+        self._pending_follow_up = False
         if self.speak_thread:
             self.speak_thread.interrupt()
         if self.brain_thread:
@@ -817,6 +878,15 @@ class MainWindow(QMainWindow):
             new_config.get("audio", {}).get(
                 "barge_in_enabled", config.get("audio", "barge_in_enabled", False)
             )
+        )
+        self._follow_up_window_sec = max(
+            0.0,
+            float(
+                new_config.get("audio", {}).get(
+                    "follow_up_window_sec",
+                    config.get("audio", "follow_up_window_sec", 4.5),
+                )
+            ),
         )
         if self.listen_thread and self.listen_thread.isRunning():
             self.stop_listen()

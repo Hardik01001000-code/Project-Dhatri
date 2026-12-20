@@ -37,6 +37,8 @@ class ListenThread(QThread):
         super().__init__()
         self.shutdown_event = threading.Event()
         self.mute_event = threading.Event()  # Acoustic echo suppression during TTS
+        self.manual_trigger_event = threading.Event()  # Push-to-Talk instant capture
+        self.follow_up_event = threading.Event()  # Post-reply follow-up listening window
         self.state_queue: queue.Queue = queue.Queue()
         self.latest_diagnostics: Dict[str, Any] = {}
 
@@ -59,7 +61,7 @@ class ListenThread(QThread):
         self.min_speech_rms = (
             min_speech_rms
             if min_speech_rms is not None
-            else config.get("audio", "min_speech_rms", 180.0)
+            else config.get("audio", "min_speech_rms", 120.0)
         )
 
         self.worker_options: Dict[str, Any] = {
@@ -68,19 +70,38 @@ class ListenThread(QThread):
             "enable_dc_blocker": config.get("audio", "enable_dc_blocker", True),
             "wake_word_model": config.get("audio", "wake_word_model", "dhatri.onnx"),
             "wake_word_verifier_path": config.get("audio", "wake_word_verifier_path"),
-            "wake_word_vad_threshold": config.get("audio", "wake_word_vad_threshold", 0.0),
+            "wake_word_vad_threshold": config.get("audio", "wake_word_vad_threshold", 0.25),
             "wake_word_patience": config.get("audio", "wake_word_patience", 2),
             "wake_word_cooldown_sec": config.get("audio", "wake_word_cooldown_sec", 1.5),
             "phantom_trigger_auto_raise": config.get(
                 "audio", "phantom_trigger_auto_raise", True
             ),
             "barge_in_enabled": config.get("audio", "barge_in_enabled", False),
+            "follow_up_window_sec": config.get("audio", "follow_up_window_sec", 4.5),
+            "manual_trigger_event": self.manual_trigger_event,
+            "follow_up_event": self.follow_up_event,
             "max_stream_reconnect_attempts": config.get(
                 "audio", "max_stream_reconnect_attempts", 10
             ),
             "transcription_timeout_sec": config.get(
                 "audio", "transcription_timeout_sec", 10.0
             ),
+            "stt_profile": config.get("audio", "stt_profile", "auto"),
+            "stt_languages": config.get("audio", "stt_languages", ["en", "te"]),
+            "stt_device": config.get("audio", "stt_device", "auto"),
+            "stt_compute_type": config.get("audio", "stt_compute_type", "int8"),
+            "stt_vram_min_turbo_mb": config.get("audio", "stt_vram_min_turbo_mb", 1900),
+            "stt_vram_min_small_mb": config.get("audio", "stt_vram_min_small_mb", 850),
+            "stt_multilingual_per_segment": config.get(
+                "audio", "stt_multilingual_per_segment", True
+            ),
+            "stt_without_timestamps": config.get(
+                "audio", "stt_without_timestamps", True
+            ),
+            "stt_slang_hotwords_enabled": config.get(
+                "audio", "stt_slang_hotwords_enabled", True
+            ),
+            "stt_custom_hotwords": config.get("audio", "stt_custom_hotwords", []),
             "adaptive_noise_floor": config.get("audio", "adaptive_noise_floor", True),
             "noise_floor_window_chunks": config.get(
                 "audio", "noise_floor_window_chunks", 100
@@ -100,9 +121,20 @@ class ListenThread(QThread):
         Prevents speaker audio from bleeding into the mic unless barge-in is enabled.
         """
         if muted:
+            self.follow_up_event.clear()
             self.mute_event.set()
         else:
             self.mute_event.clear()
+
+    def trigger_listen(self) -> None:
+        """Trigger immediate Push-to-Talk speech capture without waiting for wake word."""
+        self.follow_up_event.clear()
+        self.manual_trigger_event.set()
+
+    def trigger_follow_up(self) -> None:
+        """Open a quiet post-reply follow-up listening window without wake word."""
+        if not self.mute_event.is_set() and not self.shutdown_event.is_set():
+            self.follow_up_event.set()
 
     def _spawn_worker(self, listen_worker_fn: Any) -> threading.Thread:
         self._fatal_mic_error = False
@@ -211,8 +243,10 @@ class ListenThread(QThread):
                 self.state_signal.emit("MIC_ERROR")
                 break
 
-        worker_thread.join(timeout=1.5)
+        worker_thread.join(timeout=2.5)
 
     def stop(self) -> None:
         self.shutdown_event.set()
-        self.wait(3000)
+        self.manual_trigger_event.clear()
+        self.follow_up_event.clear()
+        self.wait(3500)

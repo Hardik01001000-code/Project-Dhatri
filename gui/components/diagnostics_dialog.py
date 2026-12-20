@@ -803,11 +803,17 @@ class DiagnosticsView(QWidget):
             if lt is not None:
                 l_diag = getattr(lt, "latest_diagnostics", {}) or {}
         ww_model = str(l_diag.get("wake_word_model") or config.get("audio", "wake_word_model", "dhatri.onnx")).upper()
+        stt_model = str(l_diag.get("stt_model") or config.get("audio", "stt_profile", "auto")).upper()
+        stt_dev = str(l_diag.get("stt_device") or "auto").upper()
+        stt_langs = str(
+            l_diag.get("stt_languages")
+            or ",".join(config.get("audio", "stt_languages", ["en", "te"]) or ["en", "te"])
+        ).upper()
         noise_rms = float(l_diag.get("ambient_noise_floor_rms") or 0.0)
         triggers = int(l_diag.get("wake_word_triggers") or 0)
         avg_stt = float(l_diag.get("avg_transcription_latency_ms") or 0.0)
         self.auditory_state_lbl.setText(cur_listen)
-        self.auditory_pipe_lbl.setText(f"{ww_model} + WEBRTC VAD")
+        self.auditory_pipe_lbl.setText(f"{ww_model} · {stt_model} ({stt_dev}) [{stt_langs}]")
         self.auditory_rms_lbl.setText(f"{noise_rms:.0f} RMS FLOOR")
         self.auditory_trig_lbl.setText(
             f"{triggers} TRIG · {avg_stt:.0f}MS STT" if avg_stt > 0 else f"{triggers} TRIGGERS"
