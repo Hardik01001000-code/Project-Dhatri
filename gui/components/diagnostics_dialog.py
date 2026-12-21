@@ -43,9 +43,16 @@ from gui.components.fui_widgets import (
     MicroBarChartWidget,
     SegmentedMeterWidget,
 )
+from gui.service_state import (
+    ServiceStatus,
+    coerce_service_status,
+    service_accent_color,
+    service_badge_text,
+)
 from gui.styles import (
     COLOR_BG,
     COLOR_ERROR,
+    COLOR_OFFLINE,
     COLOR_ON_PRIMARY,
     COLOR_PRIMARY,
     COLOR_PRIMARY_HOVER,
@@ -57,7 +64,7 @@ from gui.styles import (
     FONT_DISPLAY,
     FONT_MONO,
 )
-from gui.telemetry import collect_hardware_telemetry
+from gui.telemetry import get_cached_hardware_telemetry
 
 _ASSETS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
 
@@ -138,8 +145,17 @@ class SchematicCenterStage(QWidget):
         self.setMinimumSize(360, 390)
 
         self._timer = QTimer(self)
+        self._timer.setInterval(33)
         self._timer.timeout.connect(self._tick)
-        self._timer.start(33)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def hideEvent(self, event) -> None:
+        self._timer.stop()
+        super().hideEvent(event)
 
     def _tick(self) -> None:
         self._sweep_t = (self._sweep_t + 0.012) % 1.0
@@ -222,14 +238,17 @@ class SchematicCenterStage(QWidget):
             QPointF(sweep_rect.right(), sweep_rect.bottom()),
         )
 
-        # Callout leader lines connecting head nodes toward left & right columns
-        self._draw_callout(painter, QPointF(cx - dim * 0.14, cy - dim * 0.16), QPointF(6.0, h * 0.18), COLOR_SECONDARY)
-        self._draw_callout(painter, QPointF(cx - dim * 0.08, cy - dim * 0.02), QPointF(6.0, h * 0.48), COLOR_PRIMARY)
-        self._draw_callout(painter, QPointF(cx - dim * 0.06, cy + dim * 0.14), QPointF(6.0, h * 0.78), COLOR_PRIMARY, dashed=True)
-
-        self._draw_callout(painter, QPointF(cx + dim * 0.18, cy - dim * 0.06), QPointF(w - 6.0, h * 0.18), COLOR_PRIMARY)
-        self._draw_callout(painter, QPointF(cx + dim * 0.10, cy + dim * 0.08), QPointF(w - 6.0, h * 0.48), COLOR_PRIMARY)
-        self._draw_callout(painter, QPointF(cx + dim * 0.08, cy - dim * 0.10), QPointF(w - 6.0, h * 0.78), COLOR_PRIMARY)
+        # Peripheral alignment reticle ticks (do not cross over wireframe face labels)
+        tick_col = QColor(56, 189, 248, 120)
+        painter.setPen(QPen(tick_col, 1.2))
+        for fy in (0.20, 0.50, 0.80):
+            y = h * fy
+            painter.drawLine(QPointF(6.0, y), QPointF(24.0, y))
+            painter.drawLine(QPointF(w - 24.0, y), QPointF(w - 6.0, y))
+            painter.setBrush(tick_col)
+            painter.drawEllipse(QPointF(27.0, y), 2.0, 2.0)
+            painter.drawEllipse(QPointF(w - 27.0, y), 2.0, 2.0)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
 
     @staticmethod
     def _draw_callout(
@@ -323,10 +342,10 @@ class DiagnosticsView(QWidget):
         )
         title_box.addWidget(main_title)
 
-        self.mesh_status_lbl = QLabel("ALL 4 MICROSERVICES NOMINAL · HEALTH 100%")
+        self.mesh_status_lbl = QLabel("0 / 4 NODES ONLINE · INITIALIZING...")
         self.mesh_status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.mesh_status_lbl.setStyleSheet(
-            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.8px; color: {COLOR_TEXT_SECONDARY};"
+            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.5px; color: {COLOR_OFFLINE};"
         )
         title_box.addWidget(self.mesh_status_lbl)
         c_lay.addLayout(title_box)
@@ -348,8 +367,10 @@ class DiagnosticsView(QWidget):
 
         # Slim Diagnostic Footer
         footer = QFrame()
+        footer.setObjectName("diagFooter")
         footer.setStyleSheet(
-            "QFrame { background: rgba(7, 9, 13, 0.72); border-top: 1px solid rgba(255, 255, 255, 0.08); }"
+            "QFrame#diagFooter { background: rgba(7, 9, 13, 0.78); "
+            "border-top: 1px solid rgba(255, 255, 255, 0.08); }"
         )
         f_lay = QHBoxLayout(footer)
         f_lay.setContentsMargins(6, 10, 6, 10)
@@ -450,14 +471,14 @@ class DiagnosticsView(QWidget):
         return card
 
     def _build_cognitive_card(self) -> HudGlassFrame:
-        card = HudGlassFrame(
-            corner_color=COLOR_PRIMARY,
-            corner_alpha=200,
+        self.cognitive_card = HudGlassFrame(
+            corner_color=COLOR_OFFLINE,
+            corner_alpha=150,
             corner_size=8,
-            top_accent_color=COLOR_PRIMARY,
-            bg_alpha=155,
+            top_accent_color=COLOR_OFFLINE,
+            bg_alpha=140,
         )
-        lay = QVBoxLayout(card)
+        lay = QVBoxLayout(self.cognitive_card)
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(8)
 
@@ -469,9 +490,9 @@ class DiagnosticsView(QWidget):
         )
         hdr.addWidget(t)
         hdr.addStretch(1)
-        self.brain_status_lbl = QLabel("STANDBY")
+        self.brain_status_lbl = QLabel("OFFLINE")
         self.brain_status_lbl.setStyleSheet(
-            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.2px; color: {COLOR_PRIMARY};"
+            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.2px; color: {COLOR_OFFLINE};"
         )
         hdr.addWidget(self.brain_status_lbl)
         lay.addLayout(hdr)
@@ -479,11 +500,11 @@ class DiagnosticsView(QWidget):
         mid = QHBoxLayout()
         info_col = QVBoxLayout()
         info_col.setSpacing(2)
-        self.brain_model_lbl = QLabel("QWEN2.5:3B · AUTO")
+        self.brain_model_lbl = QLabel("QWEN3.5:2B · OLLAMA")
         self.brain_model_lbl.setStyleSheet(f"font-family: {FONT_MONO}; font-size: 10px; color: {COLOR_TEXT_MUTED};")
         info_col.addWidget(self.brain_model_lbl)
-        self.brain_profile_lbl = QLabel("PROFILE: AUTO")
-        self.brain_profile_lbl.setStyleSheet(f"font-family: {FONT_MONO}; font-size: 10px; color: {COLOR_PRIMARY};")
+        self.brain_profile_lbl = QLabel("CLOUD: CHECKING")
+        self.brain_profile_lbl.setStyleSheet(f"font-family: {FONT_MONO}; font-size: 10px; color: {COLOR_OFFLINE};")
         info_col.addWidget(self.brain_profile_lbl)
         mid.addLayout(info_col, stretch=1)
 
@@ -496,12 +517,12 @@ class DiagnosticsView(QWidget):
         wk.setStyleSheet(f"font-family: {FONT_MONO}; font-size: 10px; color: {COLOR_TEXT_SECONDARY};")
         win_row.addWidget(wk)
         win_row.addStretch(1)
-        self.win_val_lbl = QLabel("0 / 10 TURNS")
+        self.win_val_lbl = QLabel("0 / 20 MSGS")
         self.win_val_lbl.setStyleSheet(f"font-family: {FONT_MONO}; font-size: 10px; color: {COLOR_TEXT_PRIMARY};")
         win_row.addWidget(self.win_val_lbl)
         lay.addLayout(win_row)
 
-        self.win_meter = SegmentedMeterWidget(segments=16, fill_color=COLOR_PRIMARY, bar_height=4)
+        self.win_meter = SegmentedMeterWidget(segments=16, fill_color=COLOR_OFFLINE, bar_height=4)
         lay.addWidget(self.win_meter)
 
         div = QFrame()
@@ -510,15 +531,15 @@ class DiagnosticsView(QWidget):
         lay.addWidget(div)
 
         bot = QHBoxLayout()
-        bk = QLabel("CHROMADB VECTORS")
+        bk = QLabel("SQLITE FTS5 / VEC")
         bk.setStyleSheet(f"font-family: {FONT_MONO}; font-size: 10px; color: {COLOR_TEXT_MUTED};")
         bot.addWidget(bk)
         bot.addStretch(1)
-        self.chroma_val_lbl = QLabel("0 EPISODIC")
+        self.chroma_val_lbl = QLabel("0 ITEMS")
         self.chroma_val_lbl.setStyleSheet(f"font-family: {FONT_MONO}; font-size: 10px; color: {COLOR_PRIMARY};")
         bot.addWidget(self.chroma_val_lbl)
         lay.addLayout(bot)
-        return card
+        return self.cognitive_card
 
     def _build_airgap_card(self) -> HudGlassFrame:
         card = HudGlassFrame(
@@ -563,14 +584,14 @@ class DiagnosticsView(QWidget):
         return card
 
     def _build_auditory_card(self) -> HudGlassFrame:
-        card = HudGlassFrame(
-            corner_color=COLOR_PRIMARY,
-            corner_alpha=200,
+        self.auditory_card = HudGlassFrame(
+            corner_color=COLOR_OFFLINE,
+            corner_alpha=150,
             corner_size=8,
-            top_accent_color=COLOR_PRIMARY,
-            bg_alpha=155,
+            top_accent_color=COLOR_OFFLINE,
+            bg_alpha=140,
         )
-        lay = QVBoxLayout(card)
+        lay = QVBoxLayout(self.auditory_card)
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(8)
 
@@ -582,9 +603,9 @@ class DiagnosticsView(QWidget):
         )
         hdr.addWidget(t)
         hdr.addStretch(1)
-        self.auditory_state_lbl = QLabel("ARMED")
+        self.auditory_state_lbl = QLabel("OFFLINE")
         self.auditory_state_lbl.setStyleSheet(
-            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.2px; color: {COLOR_PRIMARY};"
+            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.2px; color: {COLOR_OFFLINE};"
         )
         hdr.addWidget(self.auditory_state_lbl)
         lay.addLayout(hdr)
@@ -596,38 +617,39 @@ class DiagnosticsView(QWidget):
         lay.addWidget(self.auditory_pipe_lbl)
 
         wave_box = QFrame()
-        wave_box.setStyleSheet("QFrame { background: rgba(7, 9, 13, 0.65); border: none; }")
+        wave_box.setObjectName("diagWaveBox")
+        wave_box.setStyleSheet("QFrame#diagWaveBox { background: rgba(7, 9, 13, 0.65); border: none; }")
         w_lay = QHBoxLayout(wave_box)
         w_lay.setContentsMargins(10, 6, 10, 6)
         self.diag_waveform = AudioWaveformWidget(bar_count=12)
-        self.diag_waveform.set_state("WAKEWORD", COLOR_PRIMARY)
+        self.diag_waveform.set_muted_flat(True, COLOR_OFFLINE)
         w_lay.addWidget(self.diag_waveform)
         w_lay.addStretch(1)
 
         metrics_col = QVBoxLayout()
         metrics_col.setSpacing(1)
-        self.auditory_rms_lbl = QLabel("0 RMS FLOOR")
+        self.auditory_rms_lbl = QLabel("-- RMS FLOOR")
         self.auditory_rms_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.auditory_rms_lbl.setStyleSheet(f"font-family: {FONT_MONO}; font-size: 10px; color: {COLOR_TEXT_PRIMARY};")
         metrics_col.addWidget(self.auditory_rms_lbl)
 
         self.auditory_trig_lbl = QLabel("0 TRIGGERS")
         self.auditory_trig_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.auditory_trig_lbl.setStyleSheet(f"font-family: {FONT_MONO}; font-size: 10px; color: {COLOR_PRIMARY};")
+        self.auditory_trig_lbl.setStyleSheet(f"font-family: {FONT_MONO}; font-size: 10px; color: {COLOR_OFFLINE};")
         metrics_col.addWidget(self.auditory_trig_lbl)
         w_lay.addLayout(metrics_col)
         lay.addWidget(wave_box)
-        return card
+        return self.auditory_card
 
     def _build_vocal_card(self) -> HudGlassFrame:
-        card = HudGlassFrame(
-            corner_color=COLOR_PRIMARY,
-            corner_alpha=200,
+        self.vocal_card = HudGlassFrame(
+            corner_color=COLOR_OFFLINE,
+            corner_alpha=150,
             corner_size=8,
-            top_accent_color=COLOR_PRIMARY,
-            bg_alpha=155,
+            top_accent_color=COLOR_OFFLINE,
+            bg_alpha=140,
         )
-        lay = QVBoxLayout(card)
+        lay = QVBoxLayout(self.vocal_card)
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(8)
 
@@ -639,9 +661,9 @@ class DiagnosticsView(QWidget):
         )
         hdr.addWidget(t)
         hdr.addStretch(1)
-        self.vocal_state_lbl = QLabel("READY")
+        self.vocal_state_lbl = QLabel("OFFLINE")
         self.vocal_state_lbl.setStyleSheet(
-            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.2px; color: {COLOR_PRIMARY};"
+            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.2px; color: {COLOR_OFFLINE};"
         )
         hdr.addWidget(self.vocal_state_lbl)
         lay.addLayout(hdr)
@@ -653,12 +675,12 @@ class DiagnosticsView(QWidget):
         c_row = QHBoxLayout()
         c_row.addWidget(self._mono_lbl("VOICE CLONE", COLOR_TEXT_SECONDARY))
         c_row.addStretch(1)
-        self.vocal_clone_lbl = self._mono_lbl("ZERO-SHOT ACTIVE", COLOR_PRIMARY)
+        self.vocal_clone_lbl = self._mono_lbl("AUTO", COLOR_OFFLINE)
         c_row.addWidget(self.vocal_clone_lbl)
         lay.addLayout(c_row)
 
-        self.vocal_meter = SegmentedMeterWidget(segments=12, fill_color=COLOR_PRIMARY, bar_height=7)
-        self.vocal_meter.set_value(0.84, COLOR_PRIMARY)
+        self.vocal_meter = SegmentedMeterWidget(segments=12, fill_color=COLOR_OFFLINE, bar_height=7)
+        self.vocal_meter.set_value(0.0, COLOR_OFFLINE)
         lay.addWidget(self.vocal_meter)
 
         b_row = QHBoxLayout()
@@ -668,17 +690,17 @@ class DiagnosticsView(QWidget):
         self.vocal_echo_lbl = self._mono_lbl("ECHO GATE ON", COLOR_TEXT_SECONDARY)
         b_row.addWidget(self.vocal_echo_lbl)
         lay.addLayout(b_row)
-        return card
+        return self.vocal_card
 
     def _build_vision_card(self) -> HudGlassFrame:
-        card = HudGlassFrame(
-            corner_color=COLOR_PRIMARY,
-            corner_alpha=200,
+        self.vision_card = HudGlassFrame(
+            corner_color=COLOR_OFFLINE,
+            corner_alpha=150,
             corner_size=8,
-            top_accent_color=COLOR_PRIMARY,
-            bg_alpha=155,
+            top_accent_color=COLOR_OFFLINE,
+            bg_alpha=140,
         )
-        lay = QVBoxLayout(card)
+        lay = QVBoxLayout(self.vision_card)
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(10)
 
@@ -690,14 +712,13 @@ class DiagnosticsView(QWidget):
         )
         hdr.addWidget(t)
         hdr.addStretch(1)
-        self.vision_state_lbl = QLabel("STANDBY")
+        self.vision_state_lbl = QLabel("OFFLINE")
         self.vision_state_lbl.setStyleSheet(
-            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.2px; color: {COLOR_TEXT_SECONDARY};"
+            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.2px; color: {COLOR_OFFLINE};"
         )
         hdr.addWidget(self.vision_state_lbl)
         lay.addLayout(hdr)
 
-        # Enrolled face avatar cluster
         face_row = QHBoxLayout()
         face_row.setSpacing(10)
         self.avatar_strip = QHBoxLayout()
@@ -718,8 +739,8 @@ class DiagnosticsView(QWidget):
         info_col.addWidget(self.enrolled_count_lbl)
         face_row.addLayout(info_col, stretch=1)
 
-        self.vision_dot = QLabel("●")
-        self.vision_dot.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 10px;")
+        self.vision_dot = QLabel("◌")
+        self.vision_dot.setStyleSheet(f"color: {COLOR_OFFLINE}; font-size: 10px;")
         face_row.addWidget(self.vision_dot)
         lay.addLayout(face_row)
 
@@ -733,7 +754,7 @@ class DiagnosticsView(QWidget):
         )
         enroll_btn.clicked.connect(self.manage_faces_requested.emit)
         lay.addWidget(enroll_btn)
-        return card
+        return self.vision_card
 
     @staticmethod
     def _mono_lbl(text: str, color: str) -> QLabel:
@@ -741,9 +762,12 @@ class DiagnosticsView(QWidget):
         lbl.setStyleSheet(f"font-family: {FONT_MONO}; font-size: 10px; color: {color};")
         return lbl
 
+    def record_brain_activity(self, ratio: float) -> None:
+        self.token_bars.push_bar(ratio, COLOR_PRIMARY)
+
     def refresh_diagnostics(self) -> None:
-        """Query live telemetry from host subsystems and update every card."""
-        hw = collect_hardware_telemetry()
+        """Query cached telemetry from host subsystems and update every card honestly."""
+        hw = get_cached_hardware_telemetry()
         if hw.cuda_available and hw.vram_total_gb > 0:
             self.gpu_load_lbl.setText(f"LOAD {hw.gpu_load_percent:.0f}%")
             self.gpu_spec_lbl.setText(
@@ -751,18 +775,23 @@ class DiagnosticsView(QWidget):
             )
             self.diag_vram_val.setText(f"{hw.vram_used_gb:.1f} / {hw.vram_total_gb:.1f} GB")
             self.diag_vram_meter.set_value(hw.vram_percent / 100.0, COLOR_SECONDARY)
-        else:
+        elif hw.ram_total_gb > 0:
             self.gpu_load_lbl.setText("CPU MODE")
             self.gpu_spec_lbl.setText(f"CPU FALLBACK / {hw.ram_total_gb:.0f}GB RAM")
             self.diag_vram_val.setText("0.0 / 0.0 GB")
-            self.diag_vram_meter.set_value(0.0, COLOR_TEXT_MUTED)
+            self.diag_vram_meter.set_value(0.0, COLOR_OFFLINE)
+        else:
+            self.gpu_load_lbl.setText("PROBING")
+            self.gpu_spec_lbl.setText("SAMPLING GPU & HOST RAM...")
 
         self.diag_ram_val.setText(f"{hw.ram_used_gb:.1f} / {hw.ram_total_gb:.1f} GB")
         self.diag_ram_meter.set_value(hw.ram_percent / 100.0, COLOR_SECONDARY)
 
+        host = self._host
+        svc_store = getattr(host, "service_states", None) if host is not None else None
+
         # Brain
         b_diag: dict[str, Any] = {}
-        host = self._host
         if host is not None and getattr(host, "brain_thread", None) and hasattr(host.brain_thread, "get_diagnostics"):
             try:
                 b_diag = host.brain_thread.get_diagnostics() or {}
@@ -770,15 +799,27 @@ class DiagnosticsView(QWidget):
                 b_diag = {}
 
         b_avail = bool(b_diag.get("ollama_available", False))
-        b_model = str(b_diag.get("model") or config.get("brain", "preferred_model", "qwen2.5:3b")).upper()
-        b_prof = str(b_diag.get("resource_profile") or config.get("brain", "resource_profile", "auto")).upper()
-        self.brain_status_lbl.setText("CONNECTED" if b_avail else "STANDBY")
+        b_status = svc_store.status("brain") if svc_store is not None else (
+            ServiceStatus.ONLINE if b_avail else ServiceStatus.OFFLINE
+        )
+        b_col = service_accent_color(b_status)
+        b_model = str(b_diag.get("model") or "qwen3.5:2b").upper()
+        cloud_ok = bool(b_diag.get("cloud_configured", False))
+        self.cognitive_card.set_visual_state(b_status)
+        self.brain_status_lbl.setText(service_badge_text(b_status))
         self.brain_status_lbl.setStyleSheet(
-            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.2px; "
-            f"color: {COLOR_SUCCESS if b_avail else COLOR_SECONDARY};"
+            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.2px; color: {b_col};"
         )
         self.brain_model_lbl.setText(f"{b_model} · OLLAMA")
-        self.brain_profile_lbl.setText(f"PROFILE: {b_prof}")
+        self.brain_profile_lbl.setText(
+            "CLOUD: GEMINI READY" if cloud_ok else "CLOUD: OFF / UNSET"
+        )
+        self.brain_profile_lbl.setStyleSheet(
+            f"font-family: {FONT_MONO}; font-size: 10px; "
+            f"color: {COLOR_PRIMARY if cloud_ok else COLOR_OFFLINE};"
+        )
+        if b_status is not ServiceStatus.ONLINE:
+            self.token_bars.set_idle(True, COLOR_OFFLINE)
 
         m_stats = b_diag.get("memory_stats", {}) or {}
         win_cnt = int(m_stats.get("conversation_window_size", 0) or 0)
@@ -786,22 +827,28 @@ class DiagnosticsView(QWidget):
         epi_cnt = int(m_stats.get("episodic_memory_count", 0) or 0)
         rules_cnt = int(b_diag.get("learnings_count", 0) or 0)
         self.win_val_lbl.setText(f"{win_cnt} / {max_turns * 2} MSGS")
-        self.win_meter.set_value(min(1.0, win_cnt / max(1.0, float(max_turns * 2))), COLOR_PRIMARY)
-        self.chroma_val_lbl.setText(f"{epi_cnt} EPISODIC")
+        self.win_meter.set_value(
+            min(1.0, win_cnt / max(1.0, float(max_turns * 2))),
+            COLOR_PRIMARY if b_status is ServiceStatus.ONLINE else COLOR_OFFLINE,
+        )
+        self.chroma_val_lbl.setText(f"{epi_cnt} ITEMS")
 
         offline = bool(b_diag.get("offline_mode", config.get("brain", "offline_mode", False)))
-        self.airgap_badge_lbl.setText("100% SEALED" if offline else "HYBRID LOCAL")
-        self.airgap_net_lbl.setText("STRICT OFFLINE" if offline else "WIKI ON DEMAND")
-        self.airgap_rules_lbl.setText(f"{rules_cnt} RULES STORED")
+        self.airgap_badge_lbl.setText("100% SEALED" if offline else "AIR-GAPPED")
+        self.airgap_net_lbl.setText("STRICT OFFLINE" if offline else ("CLOUD READY" if cloud_ok else "LOCAL ONLY"))
+        self.airgap_rules_lbl.setText(f"{rules_cnt} FACTS STORED")
 
         # Listen
         l_diag: dict[str, Any] = {}
         cur_listen = "STANDBY"
         if host is not None:
-            cur_listen = str(getattr(host, "current_listen_state", "WAKEWORD")).upper()
+            cur_listen = str(getattr(host, "current_listen_state", "STANDBY")).upper()
             lt = getattr(host, "listen_thread", None)
             if lt is not None:
                 l_diag = getattr(lt, "latest_diagnostics", {}) or {}
+        l_status = svc_store.status("listen") if svc_store is not None else coerce_service_status(cur_listen)
+        l_col = service_accent_color(l_status)
+        self.auditory_card.set_visual_state(l_status)
         ww_model = str(l_diag.get("wake_word_model") or config.get("audio", "wake_word_model", "dhatri.onnx")).upper()
         stt_model = str(l_diag.get("stt_model") or config.get("audio", "stt_profile", "auto")).upper()
         stt_dev = str(l_diag.get("stt_device") or "auto").upper()
@@ -812,13 +859,20 @@ class DiagnosticsView(QWidget):
         noise_rms = float(l_diag.get("ambient_noise_floor_rms") or 0.0)
         triggers = int(l_diag.get("wake_word_triggers") or 0)
         avg_stt = float(l_diag.get("avg_transcription_latency_ms") or 0.0)
-        self.auditory_state_lbl.setText(cur_listen)
+        self.auditory_state_lbl.setText(service_badge_text(l_status))
+        self.auditory_state_lbl.setStyleSheet(
+            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.2px; color: {l_col};"
+        )
         self.auditory_pipe_lbl.setText(f"{ww_model} · {stt_model} ({stt_dev}) [{stt_langs}]")
-        self.auditory_rms_lbl.setText(f"{noise_rms:.0f} RMS FLOOR")
+        self.auditory_rms_lbl.setText(f"{noise_rms:.0f} RMS FLOOR" if noise_rms > 0 else "-- RMS FLOOR")
         self.auditory_trig_lbl.setText(
             f"{triggers} TRIG · {avg_stt:.0f}MS STT" if avg_stt > 0 else f"{triggers} TRIGGERS"
         )
-        self.diag_waveform.set_state(cur_listen, COLOR_PRIMARY)
+        self.auditory_trig_lbl.setStyleSheet(f"font-family: {FONT_MONO}; font-size: 10px; color: {l_col};")
+        if l_status is ServiceStatus.ONLINE:
+            self.diag_waveform.set_state(cur_listen, COLOR_PRIMARY)
+        else:
+            self.diag_waveform.set_muted_flat(True, l_col)
 
         # Speak
         s_diag: dict[str, Any] = {}
@@ -829,11 +883,22 @@ class DiagnosticsView(QWidget):
                 s_diag = {}
         s_muted = bool(s_diag.get("is_muted", False))
         s_loaded = bool(s_diag.get("loaded", False))
+        s_status = svc_store.status("speak") if svc_store is not None else (
+            (ServiceStatus.MUTED if s_loaded else ServiceStatus.MUTED_LAZY)
+            if s_muted
+            else (ServiceStatus.ONLINE if s_loaded else ServiceStatus.OFFLINE)
+        )
+        s_col = service_accent_color(s_status, online_color=COLOR_SUCCESS)
+        self.vocal_card.set_visual_state(s_status, online_color=COLOR_SUCCESS)
         sr_khz = float(s_diag.get("active_sample_rate", 44100) or 44100) / 1000.0
         lat_ms = float(s_diag.get("last_latency_ms") or 0.0)
-        self.vocal_state_lbl.setText("MUTED" if s_muted else ("ACTIVE" if s_loaded else "LAZY"))
+        self.vocal_state_lbl.setText(service_badge_text(s_status))
+        self.vocal_state_lbl.setStyleSheet(
+            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.2px; color: {s_col};"
+        )
         self.vocal_clone_lbl.setText(str(s_diag.get("clone_mode", "auto")).upper())
-        self.vocal_meter.set_value(0.0 if s_muted else (0.9 if s_loaded else 0.45), COLOR_TEXT_MUTED if s_muted else COLOR_PRIMARY)
+        self.vocal_clone_lbl.setStyleSheet(f"font-family: {FONT_MONO}; font-size: 10px; color: {s_col};")
+        self.vocal_meter.set_value(0.9 if s_status is ServiceStatus.ONLINE else 0.0, s_col)
         self.vocal_sr_lbl.setText(
             f"{sr_khz:.1f} KHZ · {lat_ms:.0f}MS" if lat_ms > 0 else f"{sr_khz:.1f} KHZ"
         )
@@ -853,7 +918,6 @@ class DiagnosticsView(QWidget):
             pass
 
         if not people:
-            # Lightweight directory scan without loading heavy ONNX models if Vision is off
             known_dir = os.path.join(
                 os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                 "vision_microservice",
@@ -871,11 +935,19 @@ class DiagnosticsView(QWidget):
                         if imgs:
                             people.append({"name": entry, "count": len(imgs), "files": imgs})
 
-        v_status = str(v_diag.get("status", "STANDBY")).upper()
-        self.vision_state_lbl.setText(v_status)
-        self.vision_dot.setStyleSheet(
-            f"color: {COLOR_SUCCESS if v_status == 'ONLINE' else COLOR_PRIMARY}; font-size: 10px;"
+        v_raw = str(v_diag.get("status", "stopped")).upper()
+        v_status = svc_store.status("vision") if svc_store is not None else (
+            ServiceStatus.ONLINE if v_raw == "ONLINE" else ServiceStatus.OFFLINE
         )
+        v_col = service_accent_color(v_status, online_color=COLOR_SUCCESS)
+        self.vision_card.set_visual_state(v_status, online_color=COLOR_SUCCESS)
+        self.vision_state_lbl.setText(service_badge_text(v_status))
+        self.vision_state_lbl.setStyleSheet(
+            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.2px; color: {v_col};"
+        )
+        v_glyph = "●" if v_status is ServiceStatus.ONLINE else ("◐" if v_status is ServiceStatus.LOADING else "◌")
+        self.vision_dot.setText(v_glyph)
+        self.vision_dot.setStyleSheet(f"color: {v_col}; font-size: 10px;")
         self._populate_enrolled_avatars(people)
 
         self._latest_snapshot = {
@@ -895,9 +967,21 @@ class DiagnosticsView(QWidget):
             "enrolled_people": [{"name": p["name"], "photos": p["count"]} for p in people],
         }
 
-        healthy_cnt = int(b_avail) + int(cur_listen != "MIC_ERROR") + int(not s_muted) + 1
-        self.mesh_status_lbl.setText(
-            f"{healthy_cnt} / 4 NODES ACTIVE · LOCAL EDGE HEALTH NOMINAL"
+        statuses = (b_status, l_status, s_status, v_status)
+        online_cnt = sum(1 for st in statuses if st is ServiceStatus.ONLINE)
+        fault_cnt = sum(1 for st in statuses if st is ServiceStatus.ERROR)
+        if fault_cnt > 0:
+            summary = f"{online_cnt} / 4 NODES ONLINE · {fault_cnt} FAULT"
+            sum_col = COLOR_ERROR
+        elif online_cnt == 4:
+            summary = "4 / 4 NODES ONLINE · ALL SYSTEMS NOMINAL"
+            sum_col = COLOR_SUCCESS
+        else:
+            summary = f"{online_cnt} / 4 NODES ONLINE · {4 - online_cnt} STANDBY / INIT"
+            sum_col = COLOR_SECONDARY if online_cnt > 0 else COLOR_OFFLINE
+        self.mesh_status_lbl.setText(summary)
+        self.mesh_status_lbl.setStyleSheet(
+            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.5px; color: {sum_col};"
         )
 
     def _populate_enrolled_avatars(self, people: list[dict[str, Any]]) -> None:

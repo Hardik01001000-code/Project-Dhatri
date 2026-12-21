@@ -22,6 +22,7 @@ class SpeakThread(QThread):
     speaking_started = pyqtSignal()
     speaking_finished = pyqtSignal()
     speaking_rms = pyqtSignal(float)
+    status_signal = pyqtSignal(str, str)  # (status, detail)
 
     def __init__(self) -> None:
         super().__init__()
@@ -142,9 +143,21 @@ class SpeakThread(QThread):
     def set_muted(self, muted: bool) -> None:
         with self._state_lock:
             self.is_muted = bool(muted)
+            loaded = self.engine is not None
+            failed = self._load_failed
         config.set("voice", "is_muted", bool(muted))
         if muted:
             self.interrupt()
+            self.status_signal.emit(
+                "muted" if loaded else "muted_lazy",
+                "Voice synthesis muted." if loaded else "Voice muted (load deferred to save VRAM).",
+            )
+        elif failed:
+            self.status_signal.emit("error", "TTS engine failed to initialize.")
+        elif loaded:
+            self.status_signal.emit("online", "Voice synthesis ready.")
+        else:
+            self.status_signal.emit("loading", "Loading voice synthesis models...")
 
     def set_voice(self, voice_path: str) -> None:
         """Update the cloned reference voice while preserving external paths in config."""
@@ -218,6 +231,7 @@ class SpeakThread(QThread):
             )
 
         print("[Dhatri Speak] Initializing TTS Engine...")
+        self.status_signal.emit("loading", "Loading MeloTTS + OpenVoice V2...")
         try:
             import time as _time
 
@@ -242,10 +256,15 @@ class SpeakThread(QThread):
                 vc_tau=float(config.get("voice", "vc_tau", 0.55)),
             )
             print("[Dhatri Speak] TTS Engine ready!")
+            self.status_signal.emit(
+                "muted" if self.is_muted else "online",
+                "Voice synthesis muted." if self.is_muted else "MeloTTS + OpenVoice V2 ready.",
+            )
             return True
         except Exception as exc:
             print(f"[Dhatri Speak] Error starting TTS Engine: {exc}")
             self._load_failed = True
+            self.status_signal.emit("error", f"TTS load failed: {exc}")
             return False
 
     def _is_generation_valid(self, gen_id: int) -> bool:
@@ -257,6 +276,7 @@ class SpeakThread(QThread):
         lazy_muted = bool(config.get("brain", "lazy_load_tts_when_muted", True))
         if self.is_muted and lazy_muted:
             print("[Dhatri Speak] Voice is muted — deferring TTS import & VRAM load until unmuted.")
+            self.status_signal.emit("muted_lazy", "Voice muted (load deferred to save VRAM).")
         else:
             self._ensure_engine_loaded()
 

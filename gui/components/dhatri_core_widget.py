@@ -1,9 +1,9 @@
 """Centered Detroit: Become Human / CyberLife FUI Dhatri Android Core Widget.
 
 Renders the custom Chibi Dhatri portraits with a feathered radial blend mask,
-counter-rotating concentric HUD reticle rings, live volumetric state glow,
-12-bar RMS audio waveform, cinematic live subtitle card, and 5-state mood
-expression selector (Calm, Thinking, Warm, Alert, Cooldown).
+counter-rotating concentric HUD reticle rings (auto-paused when hidden),
+live volumetric state glow, 12-bar RMS audio waveform, cinematic subtitle card,
+and 5-state mood expression selector.
 """
 
 from __future__ import annotations
@@ -12,13 +12,12 @@ import os
 import re
 from typing import Dict
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QPointF, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import (
     QBrush,
     QColor,
     QCursor,
     QPainter,
-    QPainterPath,
     QPen,
     QPixmap,
     QRadialGradient,
@@ -54,7 +53,7 @@ EXPRESSION_CONFIGS: Dict[str, Dict[str, str]] = {
         "pill_title": "Calm",
         "led_label": "CALM",
         "speaking": "DHATRI // SYNTHETIC CORE",
-        "status": "Armed & listening locally — 14ms latency · 99.4% confidence",
+        "status": "Initializing local services...",
         "subtitle": "Armed and standing by locally. Say 'Dhatri' or send a directive.",
         "color": COLOR_PRIMARY,
     },
@@ -63,8 +62,8 @@ EXPRESSION_CONFIGS: Dict[str, Dict[str, str]] = {
         "pill_title": "Thinking",
         "led_label": "PROCESSING",
         "speaking": "COGNITIVE_CORE // COMPUTING",
-        "status": "Querying local ChromaDB episodic vectors & Ollama...",
-        "subtitle": "Indexing episodic vector embeddings and synthesizing response...",
+        "status": "Querying local SQLite memory & Ollama Clerk...",
+        "subtitle": "Checking local memory and synthesizing response...",
         "color": COLOR_PRIMARY,
     },
     "playful": {
@@ -72,7 +71,7 @@ EXPRESSION_CONFIGS: Dict[str, Dict[str, str]] = {
         "pill_title": "Warm",
         "led_label": "ENGAGED",
         "speaking": "AUDIO_SYNTH // SPEAKING",
-        "status": "Engaged & speaking via OpenVoice V2 / MeloTTS",
+        "status": "Engaged & speaking via MeloTTS + OpenVoice V2",
         "subtitle": "All systems ready. Voice synthesis pipeline active.",
         "color": COLOR_SUCCESS,
     },
@@ -81,7 +80,7 @@ EXPRESSION_CONFIGS: Dict[str, Dict[str, str]] = {
         "pill_title": "Alert",
         "led_label": "ALERT",
         "speaking": "OPTIC_AUDIO // ACTIVE",
-        "status": "New visual or acoustic stimulus detected in frame",
+        "status": "New visual or acoustic stimulus detected",
         "subtitle": "Active capture — listening closely to your input.",
         "color": COLOR_SECONDARY,
     },
@@ -91,14 +90,13 @@ EXPRESSION_CONFIGS: Dict[str, Dict[str, str]] = {
         "led_label": "COOLDOWN",
         "speaking": "SYS_FAULT // COOLDOWN",
         "status": "Subsystem recovery / safe local fallback active",
-        "subtitle": "Audio or compute subsystem recovering — local safe mode active.",
+        "subtitle": "A subsystem is recovering — check Diagnostics (F1).",
         "color": COLOR_ERROR,
     },
 }
 
 
 def _load_feathered_pixmap(filepath: str, size: int) -> QPixmap:
-    """Load an avatar image scaled smoothly and masked with a radial fade."""
     src = QPixmap(filepath)
     if src.isNull():
         return QPixmap()
@@ -121,7 +119,6 @@ def _load_feathered_pixmap(filepath: str, size: int) -> QPixmap:
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
-    # Clip smoothly with feathered radial mask (matching CSS chibi-blend)
     mask = QPixmap(size, size)
     mask.fill(Qt.GlobalColor.transparent)
     mp = QPainter(mask)
@@ -156,13 +153,22 @@ class DhatriAvatarStage(QWidget):
         self._cache: dict[tuple[str, int], QPixmap] = {}
 
         if compact:
-            self.setFixedSize(256, 256)
+            self.setFixedSize(224, 224)
         else:
-            self.setFixedSize(390, 390)
+            self.setFixedSize(368, 368)
 
         self._timer = QTimer(self)
+        self._timer.setInterval(33)
         self._timer.timeout.connect(self._tick)
-        self._timer.start(33)  # ~30 FPS subtle orbital rotation
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def hideEvent(self, event) -> None:
+        self._timer.stop()
+        super().hideEvent(event)
 
     def set_expression(self, expr: str, color: str | None = None) -> None:
         if expr in EXPRESSION_CONFIGS:
@@ -201,7 +207,6 @@ class DhatriAvatarStage(QWidget):
         center = QPointF(w * 0.5, h * 0.48)
         dim = min(w, h)
 
-        # 1. Volumetric backlight
         glow_r = dim * 0.48
         glow = QRadialGradient(center, glow_r)
         c_core = QColor(self._color)
@@ -215,7 +220,6 @@ class DhatriAvatarStage(QWidget):
         painter.setBrush(QBrush(glow))
         painter.drawEllipse(center, glow_r, glow_r)
 
-        # 2. Counter-rotating concentric HUD rings
         outer_r = dim * 0.45
         mid_r = dim * 0.39
         inner_r = dim * 0.33
@@ -231,7 +235,6 @@ class DhatriAvatarStage(QWidget):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawEllipse(QPointF(0.0, 0.0), outer_r, outer_r)
 
-        # Cardinal index ticks on outer ring
         tick_pen = QPen(self._color, 1.5)
         painter.setPen(tick_pen)
         painter.drawLine(QPointF(0.0, -outer_r - 5), QPointF(0.0, -outer_r + 7))
@@ -255,7 +258,6 @@ class DhatriAvatarStage(QWidget):
             painter.drawEllipse(QPointF(0.0, 0.0), inner_r, inner_r)
         painter.restore()
 
-        # 3. Centered Feathered Chibi Portrait
         img_size = int(dim * (0.86 if self._compact else 0.90))
         pix = self._get_avatar_pixmap(img_size)
         if not pix.isNull():
@@ -278,15 +280,14 @@ class DhatriCoreWidget(QWidget):
         self._live_status_override = ""
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 4, 6, 4)
+        root.setContentsMargins(4, 4, 4, 4)
         root.setSpacing(6 if compact else 8)
         root.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        # Avatar Stage + floating bottom LED pill (compact mode)
         stage_wrap = QWidget()
         stage_lay = QVBoxLayout(stage_wrap)
         stage_lay.setContentsMargins(0, 0, 0, 0)
-        stage_lay.setSpacing(0)
+        stage_lay.setSpacing(2)
         stage_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self.stage = DhatriAvatarStage(compact=compact)
@@ -295,11 +296,6 @@ class DhatriCoreWidget(QWidget):
         if compact:
             self.led_pill = QLabel("● CALM")
             self.led_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.led_pill.setStyleSheet(
-                f"background: rgba(14, 18, 26, 0.85); border: 1px solid rgba(56, 189, 248, 0.35); "
-                f"border-radius: 10px; padding: 2px 10px; font-family: {FONT_MONO}; "
-                f"font-size: 10px; letter-spacing: 1.5px; color: {COLOR_PRIMARY};"
-            )
             stage_lay.addWidget(self.led_pill, alignment=Qt.AlignmentFlag.AlignCenter)
         else:
             self.led_pill = None
@@ -307,13 +303,8 @@ class DhatriCoreWidget(QWidget):
         root.addWidget(stage_wrap, alignment=Qt.AlignmentFlag.AlignCenter)
 
         if not compact:
-            # Minimal floating name & status lockup (Hero Screen 1)
             self.core_tag_lbl = QLabel("DHATRI // SYNTHETIC CORE")
             self.core_tag_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.core_tag_lbl.setStyleSheet(
-                f"font-family: {FONT_MONO}; font-size: 11px; letter-spacing: 2px; "
-                f"color: {COLOR_PRIMARY}; font-weight: 600;"
-            )
             root.addWidget(self.core_tag_lbl)
 
             self.status_lbl = QLabel(EXPRESSION_CONFIGS["neutral"]["status"])
@@ -330,12 +321,10 @@ class DhatriCoreWidget(QWidget):
             self.core_tag_lbl = None
             self.status_lbl = None
 
-        # Live 12-bar Audio Waveform
         self.waveform = AudioWaveformWidget(bar_count=12)
         root.addWidget(self.waveform, alignment=Qt.AlignmentFlag.AlignCenter)
 
         if compact:
-            # Translucent Cinematic Subtitle Bar (Screen 2)
             self.subtitle_card = HudGlassFrame(
                 corner_color=COLOR_PRIMARY,
                 corner_alpha=150,
@@ -343,19 +332,15 @@ class DhatriCoreWidget(QWidget):
                 top_accent_color=COLOR_PRIMARY,
                 bg_alpha=150,
             )
-            self.subtitle_card.setMinimumWidth(280)
-            self.subtitle_card.setMaximumWidth(350)
+            self.subtitle_card.setMinimumWidth(196)
+            self.subtitle_card.setMaximumWidth(330)
             self.subtitle_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
             sub_lay = QVBoxLayout(self.subtitle_card)
-            sub_lay.setContentsMargins(14, 10, 14, 12)
-            sub_lay.setSpacing(6)
+            sub_lay.setContentsMargins(12, 9, 12, 10)
+            sub_lay.setSpacing(5)
 
             self.speaking_lbl = QLabel("DHATRI // STANDBY")
             self.speaking_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.speaking_lbl.setStyleSheet(
-                f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.8px; "
-                f"color: {COLOR_PRIMARY}; font-weight: 600;"
-            )
             sub_lay.addWidget(self.speaking_lbl)
 
             self.subtitle_lbl = QLabel("“Armed and standing by locally. Ready for your command.”")
@@ -363,20 +348,21 @@ class DhatriCoreWidget(QWidget):
             self.subtitle_lbl.setWordWrap(True)
             self.subtitle_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
             self.subtitle_lbl.setStyleSheet(
-                f"font-family: {FONT_BODY}; font-size: 12px; line-height: 1.4; color: {COLOR_TEXT_PRIMARY};"
+                f"font-family: {FONT_BODY}; font-size: 12px; color: {COLOR_TEXT_PRIMARY};"
             )
             sub_lay.addWidget(self.subtitle_lbl)
             root.addWidget(self.subtitle_card, alignment=Qt.AlignmentFlag.AlignCenter)
 
-        # 5-State Mood Pills Palette
+        # 5-State Mood Pills Palette (scoped objectName prevents QFrame border cascade)
         palette_frame = QFrame()
+        palette_frame.setObjectName("moodPalette")
         palette_frame.setStyleSheet(
-            "QFrame { background: rgba(14, 18, 26, 0.72); border: 1px solid rgba(255, 255, 255, 0.08); "
-            "border-radius: 16px; }"
+            "QFrame#moodPalette { background: rgba(14, 18, 26, 0.72); "
+            "border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 16px; }"
         )
         p_lay = QHBoxLayout(palette_frame)
         p_lay.setContentsMargins(4, 3, 4, 3)
-        p_lay.setSpacing(3 if compact else 4)
+        p_lay.setSpacing(2 if compact else 4)
 
         self._mood_buttons: Dict[str, QPushButton] = {}
         for key in ("neutral", "thinking", "playful", "alert", "error"):
@@ -426,27 +412,31 @@ class DhatriCoreWidget(QWidget):
         if self.speaking_lbl is not None and self.subtitle_lbl is not None:
             self.speaking_lbl.setText(cfg["speaking"])
             self.speaking_lbl.setStyleSheet(
-                f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.8px; "
+                f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.5px; "
                 f"color: {accent}; font-weight: 600;"
             )
             sub_txt = self._live_subtitle or cfg["subtitle"]
             self.subtitle_lbl.setText(f"“{sub_txt}”" if not sub_txt.startswith("“") else sub_txt)
 
-        pad = "3px 8px" if self._compact else "4px 11px"
-        fsize = "10px" if self._compact else "10px"
+        pad = "3px 6px" if self._compact else "4px 10px"
         for k, btn in self._mood_buttons.items():
             active = k == expr
             if active:
                 btn.setStyleSheet(
                     f"QPushButton {{ background-color: {accent}; color: {COLOR_ON_PRIMARY}; "
                     f"border: none; border-radius: 11px; padding: {pad}; font-family: {FONT_MONO}; "
-                    f"font-size: {fsize}; font-weight: 700; letter-spacing: 0.8px; }}"
+                    f"font-size: 9px; font-weight: 700; letter-spacing: 0.7px; }}"
+                    if self._compact
+                    else f"QPushButton {{ background-color: {accent}; color: {COLOR_ON_PRIMARY}; "
+                    f"border: none; border-radius: 11px; padding: {pad}; font-family: {FONT_MONO}; "
+                    f"font-size: 10px; font-weight: 700; letter-spacing: 0.8px; }}"
                 )
             else:
+                fsize = "9px" if self._compact else "10px"
                 btn.setStyleSheet(
                     f"QPushButton {{ background: transparent; color: {COLOR_TEXT_SECONDARY}; "
                     f"border: none; border-radius: 11px; padding: {pad}; font-family: {FONT_MONO}; "
-                    f"font-size: {fsize}; font-weight: 500; letter-spacing: 0.8px; }}"
+                    f"font-size: {fsize}; font-weight: 500; letter-spacing: 0.7px; }}"
                     f"QPushButton:hover {{ color: {accent}; }}"
                 )
 
@@ -459,9 +449,13 @@ class DhatriCoreWidget(QWidget):
             self._user_locked_mood = False
             self._live_status_override = detail or "Capturing voice command locally..."
             self.set_expression("alert", self._live_status_override)
+        elif upper == "STT_LOADING":
+            self._user_locked_mood = False
+            self._live_status_override = detail or "Warming up speech recognition model..."
+            self.set_expression("thinking", self._live_status_override)
         elif upper == "PROCESSING":
             self._user_locked_mood = False
-            self._live_status_override = detail or "Reasoning locally with Ollama + ChromaDB..."
+            self._live_status_override = detail or "Reasoning locally with Ollama Clerk & SQLite memory..."
             self.set_expression("thinking", self._live_status_override)
         elif upper == "SPEAKING":
             self._user_locked_mood = False
@@ -469,7 +463,7 @@ class DhatriCoreWidget(QWidget):
             self.set_expression("playful", self._live_status_override)
         elif upper in ("MIC_ERROR", "RECOVERING", "ERROR"):
             self._user_locked_mood = False
-            self._live_status_override = detail or "Subsystem recovery active — check diagnostics"
+            self._live_status_override = detail or "Subsystem recovery active — check Diagnostics (F1)"
             self.set_expression("error", self._live_status_override)
         else:
             if not self._user_locked_mood:
@@ -479,6 +473,8 @@ class DhatriCoreWidget(QWidget):
                         "neutral",
                         detail or "Armed & listening locally for 'Dhatri' wake word",
                     )
+                elif upper in ("LOADING", "STARTING", "INIT"):
+                    self.set_expression("neutral", detail or "Initializing local services...")
                 else:
                     self.set_expression("neutral", detail or "Standby — microphone paused")
 

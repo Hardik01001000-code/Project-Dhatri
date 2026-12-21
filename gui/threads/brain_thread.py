@@ -10,6 +10,7 @@ Runs DhatriEngine in a dedicated background thread with:
 from __future__ import annotations
 
 import queue
+import re
 import threading
 import traceback
 from typing import Any
@@ -38,7 +39,9 @@ class BrainThread(QThread):
     request_complete = pyqtSignal(int, str)
     request_cancelled = pyqtSignal(int)
     request_error = pyqtSignal(int, str)
+    password_required = pyqtSignal(int, dict)
     reminder_due = pyqtSignal(str)
+    status_signal = pyqtSignal(str, str)  # (status, detail)
 
     def __init__(self) -> None:
         super().__init__()
@@ -49,14 +52,52 @@ class BrainThread(QThread):
         self._active_req_id = 0
         self._active_cancel_event: threading.Event | None = None
         self.engine: DhatriEngine | None = None
+        self._cached_diagnostics: dict[str, Any] = {
+            "ollama_available": False,
+            "model": "Initializing...",
+        }
+        self._diag_stop = threading.Event()
+        self._diag_thread: threading.Thread | None = None
 
-    def process(self, text: str) -> int:
+    def process(self, text: str, *, source: str = "text") -> int:
         """Queue a user prompt for processing and return its monotonic request ID."""
         with self._state_lock:
             self._next_req_id += 1
             req_id = self._next_req_id
-        self._prompt_queue.put((req_id, text))
+        self._prompt_queue.put(("prompt", req_id, text, source))
         return req_id
+
+    def unlock_and_replay(
+        self,
+        password: str,
+        *,
+        allow_others: bool | None = None,
+        keep_unlocked: bool = False,
+    ) -> int:
+        """Queue an owner-password unlock (and pending request replay) off the UI thread."""
+        with self._state_lock:
+            self._next_req_id += 1
+            req_id = self._next_req_id
+        self._prompt_queue.put(("unlock", req_id, password, allow_others, keep_unlocked))
+        return req_id
+
+    def lock_master(self) -> None:
+        if self.engine is not None:
+            self.engine.lock_master()
+
+    def has_pending_password_challenge(self) -> bool:
+        if self.engine is not None:
+            return self.engine.has_pending_password_challenge()
+        return False
+
+    def cancel_password_challenge(self) -> None:
+        if self.engine is not None:
+            self.engine.clear_pending_password_challenge()
+
+    def get_identity_status(self) -> dict[str, Any]:
+        if self.engine is not None:
+            return self.engine.get_identity_status()
+        return {"guard_enabled": True, "is_master_authorized": False, "active_label": "Initializing..."}
 
     def cancel_current(self) -> int:
         """Abort the active stream (if any), drop queued prompts, and return latest req_id."""
@@ -84,12 +125,37 @@ class BrainThread(QThread):
             self.engine.reload_config()
 
     def get_diagnostics(self) -> dict[str, Any]:
-        """Return live Brain diagnostics safely."""
-        if self.engine is not None:
-            return self.engine.get_diagnostics()
-        return {"ollama_available": False, "model": "Initializing..."}
+        """Return latest cached Brain diagnostics without blocking the UI thread."""
+        with self._state_lock:
+            return dict(self._cached_diagnostics)
+
+    def _refresh_diagnostics_cache(self) -> None:
+        if self.engine is None:
+            return
+        try:
+            snap = dict(self.engine.get_diagnostics() or {})
+        except Exception:
+            return
+        ollama_ok = bool(snap.get("ollama_available", False))
+        model = str(snap.get("model") or "qwen3.5:2b")
+        err = str(snap.get("ollama_error") or "").strip()
+        with self._state_lock:
+            self._cached_diagnostics = snap
+        if ollama_ok:
+            self.status_signal.emit("online", f"Local Clerk ready ({model})")
+        else:
+            detail = f"Ollama unavailable ({err})" if err else "Ollama starting / unreachable — Cloud fallback ready"
+            self.status_signal.emit("degraded", detail)
+
+    def _diag_poll_loop(self) -> None:
+        self._refresh_diagnostics_cache()
+        while not self._diag_stop.wait(3.0):
+            if not self._run_flag:
+                break
+            self._refresh_diagnostics_cache()
 
     def run(self) -> None:
+        self.status_signal.emit("loading", "Initializing cognitive engine...")
         try:
             with ML_IMPORT_LOCK:
                 preimport_base_ml()
@@ -99,11 +165,19 @@ class BrainThread(QThread):
             self.engine = DhatriEngine(speak_callback=self._on_reminder_due)
         except Exception as exc:
             msg = f"Failed to initialize Brain Engine: {exc}"
+            self.status_signal.emit("error", msg)
             self.error_occurred.emit(msg)
             self.request_error.emit(0, msg)
             print(f"[Brain Thread] FATAL: Engine initialization failed:\n{traceback.format_exc()}")
             return
 
+        self._diag_stop.clear()
+        self._diag_thread = threading.Thread(
+            target=self._diag_poll_loop,
+            daemon=True,
+            name="dhatri-brain-diag",
+        )
+        self._diag_thread.start()
         print("[Brain Thread] Ready and waiting for prompts.")
 
         while self._run_flag:
@@ -116,17 +190,38 @@ class BrainThread(QThread):
                 if item is None:
                     break
 
-                req_id, text = item
-                self._process_single_prompt(req_id, text)
+                kind = item[0]
+                if kind == "unlock":
+                    _, req_id, pw, allow_others, keep_unlocked = item
+                    self._process_single_prompt(
+                        req_id,
+                        "",
+                        source="unlock",
+                        unlock_payload=(pw, allow_others, keep_unlocked),
+                    )
+                else:
+                    _, req_id, text, source = item
+                    self._process_single_prompt(req_id, text, source=source)
             except Exception as exc:
                 print(f"[Brain Thread] Unexpected error in main loop: {exc}")
                 traceback.print_exc()
 
+        self._diag_stop.set()
+        if self._diag_thread is not None and self._diag_thread.is_alive():
+            self._diag_thread.join(timeout=1.5)
         if self.engine:
             self.engine.shutdown()
+        self.status_signal.emit("offline", "Brain engine stopped.")
         print("[Brain Thread] Shut down.")
 
-    def _process_single_prompt(self, req_id: int, text: str) -> None:
+    def _process_single_prompt(
+        self,
+        req_id: int,
+        text: str,
+        *,
+        source: str = "text",
+        unlock_payload: tuple[str, bool | None, bool] | None = None,
+    ) -> None:
         cancel_event = threading.Event()
         with self._state_lock:
             self._active_req_id = req_id
@@ -136,7 +231,28 @@ class BrainThread(QThread):
         streamer = SentenceStreamer()
 
         try:
-            for token in self.engine.process_prompt_stream(text, cancel_event=cancel_event):
+            if unlock_payload is not None:
+                pw, allow_others, keep_unlocked = unlock_payload
+                response = self.engine.unlock_and_replay(
+                    pw,
+                    allow_others=allow_others,
+                    keep_unlocked=keep_unlocked,
+                )
+            else:
+                response = self.engine.process_input(text, source=source)
+
+            if cancel_event.is_set() or not self._run_flag:
+                self.request_cancelled.emit(req_id)
+                return
+
+            spoken = (response.spoken_text or "").strip()
+            tokens = [
+                part.strip() + " "
+                for part in re.split(r"(?<=[.!?])\s+", spoken)
+                if part.strip()
+            ] if spoken else []
+
+            for token in tokens:
                 if cancel_event.is_set() or not self._run_flag:
                     self.request_cancelled.emit(req_id)
                     return
@@ -169,6 +285,9 @@ class BrainThread(QThread):
                 msg = "The Brain returned an empty response."
                 self.error_occurred.emit(msg)
                 self.request_error.emit(req_id, msg)
+
+            if response.route == "PASSWORD_REQUIRED":
+                self.password_required.emit(req_id, dict(response.metadata))
         except Exception as exc:
             if cancel_event.is_set():
                 self.request_cancelled.emit(req_id)
@@ -194,6 +313,7 @@ class BrainThread(QThread):
 
     def stop(self) -> None:
         self._run_flag = False
+        self._diag_stop.set()
         self.cancel_current()
         self._prompt_queue.put(None)
         self.wait(5000)

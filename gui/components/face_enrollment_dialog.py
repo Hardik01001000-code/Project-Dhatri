@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
-from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QCursor,
@@ -47,6 +47,7 @@ from gui.components.fui_widgets import FuiCanvasWidget, HudGlassFrame
 from gui.styles import (
     COLOR_BG,
     COLOR_ERROR,
+    COLOR_OFFLINE,
     COLOR_ON_PRIMARY,
     COLOR_PRIMARY,
     COLOR_PRIMARY_HOVER,
@@ -57,6 +58,7 @@ from gui.styles import (
     COLOR_TEXT_SECONDARY,
     FONT_DISPLAY,
     FONT_MONO,
+    mono_font_name,
 )
 
 
@@ -91,16 +93,37 @@ class BiometricScannerLabel(QLabel):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._inspection: Any = None
-        self._frame_size: tuple[int, int] = (1280, 720)
+        self._frame_size: tuple[int, int] = (0, 0)
         self._is_live = False
+        self._mirror = bool(config.get("vision", "mirror_feed", True))
+        self._frame_ref: Optional[np.ndarray] = None
+        self._qimage: Optional[QImage] = None
+        self._placeholder_text = "OPTIC CAPTURE STANDBY — CLICK '▶ PREVIEW' TO INITIALIZE"
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setText("OPTIC CAPTURE STANDBY — CLICK 'START PREVIEW' TO INITIALIZE")
-        self.setMinimumSize(460, 290)
+        self.setMinimumSize(300, 210)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setStyleSheet(
-            f"background-color: {COLOR_BG}; color: {COLOR_TEXT_MUTED}; "
-            f"font-family: {FONT_MONO}; font-size: 11px; letter-spacing: 1px;"
+            f"background-color: {COLOR_BG}; color: {COLOR_OFFLINE}; "
+            f"font-family: {FONT_MONO}; font-size: 11px; letter-spacing: 0.8px; border: none;"
         )
+
+    def set_display_options_from_config(self) -> None:
+        self._mirror = bool(config.get("vision", "mirror_feed", True))
+
+    def set_frame_bgr(self, bgr: np.ndarray) -> None:
+        """Bind BGR frame directly to QImage without RGB conversion or QPixmap scaling."""
+        if bgr is None or bgr.size == 0:
+            return
+        if not bgr.flags["C_CONTIGUOUS"]:
+            bgr = np.ascontiguousarray(bgr)
+        h, w, ch = bgr.shape
+        if ch != 3:
+            return
+        self._frame_ref = bgr
+        self._qimage = QImage(bgr.data, w, h, ch * w, QImage.Format.Format_BGR888)
+        self._frame_size = (max(1, w), max(1, h))
+        self.update()
 
     def set_scan_overlay(
         self,
@@ -116,22 +139,51 @@ class BiometricScannerLabel(QLabel):
 
     def set_idle(self) -> None:
         self._inspection = None
+        self._frame_size = (0, 0)
         self._is_live = False
-        self.clear()
-        self.setText("OPTIC CAPTURE STANDBY — CLICK 'START PREVIEW' TO INITIALIZE")
+        self._frame_ref = None
+        self._qimage = None
+        self._placeholder_text = "OPTIC CAPTURE STANDBY — CLICK '▶ PREVIEW' TO INITIALIZE"
         self.update()
 
     def paintEvent(self, event) -> None:
-        super().paintEvent(event)
         painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(COLOR_BG))
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         w = float(self.width())
         h = float(self.height())
         m = 12.0
         arm = 14.0
 
-        # Cinema white corner crop brackets
-        painter.setPen(QPen(QColor(255, 255, 255, 195), 1.1))
+        from gui.components.optic_canvas import compute_fit_rects
+
+        dst_rect: Optional[QRectF] = None
+        if self._qimage is not None and not self._qimage.isNull():
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            src_rect, dst_rect = compute_fit_rects(
+                self._qimage.width(), self._qimage.height(), w, h, "contain"
+            )
+            if self._mirror:
+                painter.save()
+                cx = dst_rect.center().x()
+                painter.translate(cx, 0.0)
+                painter.scale(-1.0, 1.0)
+                painter.translate(-cx, 0.0)
+                painter.drawImage(dst_rect, self._qimage, src_rect)
+                painter.restore()
+            else:
+                painter.drawImage(dst_rect, self._qimage, src_rect)
+        else:
+            font_p = painter.font()
+            font_p.setFamily(mono_font_name())
+            font_p.setPixelSize(11)
+            painter.setFont(font_p)
+            painter.setPen(QColor(COLOR_OFFLINE))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._placeholder_text)
+
+        # Cinema corner crop brackets
+        crop_col = QColor(255, 255, 255, 195) if self._is_live else QColor(148, 163, 184, 90)
+        painter.setPen(QPen(crop_col, 1.1))
         painter.drawLine(QPointF(m, m), QPointF(m + arm, m))
         painter.drawLine(QPointF(m, m), QPointF(m, m + arm))
         painter.drawLine(QPointF(w - m - arm, m), QPointF(w - m, m))
@@ -141,44 +193,50 @@ class BiometricScannerLabel(QLabel):
         painter.drawLine(QPointF(w - m - arm, h - m), QPointF(w - m, h - m))
         painter.drawLine(QPointF(w - m, h - m - arm), QPointF(w - m, h - m))
 
-        # Top-Left REC pill
+        # Top-Left REC / STANDBY pill
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(7, 9, 13, 200))
+        painter.setBrush(QColor(7, 9, 13, 205))
         painter.drawRoundedRect(QRectF(22, 16, 102, 20), 3, 3)
-        painter.setBrush(QColor(COLOR_ERROR if self._is_live else COLOR_TEXT_MUTED))
+        painter.setBrush(QColor(COLOR_ERROR if self._is_live else COLOR_OFFLINE))
         painter.drawEllipse(QRectF(29, 23, 6, 6))
 
         font = painter.font()
-        font.setFamily("JetBrains Mono")
+        font.setFamily(mono_font_name())
         font.setPixelSize(10)
         font.setBold(True)
         painter.setFont(font)
-        painter.setPen(QColor(COLOR_TEXT_PRIMARY))
-        painter.drawText(QRectF(40, 16, 80, 20), Qt.AlignmentFlag.AlignVCenter, "REC // LIVE")
+        painter.setPen(QColor(COLOR_TEXT_PRIMARY if self._is_live else COLOR_OFFLINE))
+        painter.drawText(
+            QRectF(40, 16, 80, 20),
+            Qt.AlignmentFlag.AlignVCenter,
+            "REC // LIVE" if self._is_live else "STANDBY",
+        )
 
         # Top-Right Resolution badge
-        res_rect = QRectF(w - 118, 16, 96, 20)
+        res_rect = QRectF(w - 110, 16, 88, 20)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(7, 9, 13, 200))
+        painter.setBrush(QColor(7, 9, 13, 205))
         painter.drawRoundedRect(res_rect, 3, 3)
-        painter.setPen(QColor(COLOR_PRIMARY))
+        painter.setPen(QColor(COLOR_PRIMARY if self._is_live else COLOR_OFFLINE))
         fw, fh = self._frame_size
-        painter.drawText(res_rect, Qt.AlignmentFlag.AlignCenter, f"{fw}×{fh}")
+        res_txt = f"{fw}×{fh}" if (self._is_live and fw > 0 and fh > 0) else "-- × --"
+        painter.drawText(res_rect, Qt.AlignmentFlag.AlignCenter, res_txt)
 
-        # Live SCRFD Face-Lock Box + 5-Point Landmarks mapped cleanly to displayed pixmap
+        # Live SCRFD Face-Lock Box + 5-Point Landmarks mapped cleanly to displayed frame rect
         info = self._inspection
-        pix = self.pixmap()
-        if info is None or info.best_box is None or pix is None or pix.isNull():
+        if info is None or info.best_box is None or dst_rect is None:
             return
 
-        pw = float(pix.width())
-        ph = float(pix.height())
-        ox = (w - pw) * 0.5
-        oy = (h - ph) * 0.5
+        ox = dst_rect.left()
+        oy = dst_rect.top()
+        pw = dst_rect.width()
+        ph = dst_rect.height()
         sx = pw / float(fw)
         sy = ph / float(fh)
 
         x1, y1, x2, y2 = info.best_box
+        if self._mirror:
+            x1, x2 = fw - x2, fw - x1
         bx1 = ox + x1 * sx
         by1 = oy + y1 * sy
         bx2 = ox + x2 * sx
@@ -221,7 +279,10 @@ class BiometricScannerLabel(QLabel):
         # 5-Point SCRFD Landmarks (Left Eye, Right Eye, Nose, Mouth L, Mouth R)
         kps = getattr(info, "best_kps", None)
         if kps is not None and len(kps) == 5:
-            pts = [QPointF(ox + float(pt[0]) * sx, oy + float(pt[1]) * sy) for pt in kps]
+            pts = [
+                QPointF(ox + ((float(fw) - float(pt[0])) if self._mirror else float(pt[0])) * sx, oy + float(pt[1]) * sy)
+                for pt in kps
+            ]
             tri_pen = QPen(QColor(56, 189, 248, 170), 1.0)
             tri_pen.setDashPattern([3.0, 3.0])
             painter.setPen(tri_pen)
@@ -232,6 +293,50 @@ class BiometricScannerLabel(QLabel):
             for idx, pt in enumerate(pts):
                 painter.setBrush(QColor(COLOR_SECONDARY if idx == 2 else COLOR_PRIMARY))
                 painter.drawEllipse(pt, 2.8, 2.8)
+
+
+class _FaceInspectWorker(QThread):
+    """Background worker keeping SCRFD/FIQA/HeadPose inference off the PyQt6 UI thread."""
+
+    inspected = pyqtSignal(object, int, int)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._pending: Optional[np.ndarray] = None
+        self._running = True
+
+    def submit(self, frame: np.ndarray) -> None:
+        # Drop stale frame; keep only the newest preview frame
+        self._pending = frame
+
+    def stop(self) -> None:
+        self._running = False
+        self.wait(1500)
+
+    def run(self) -> None:
+        while self._running:
+            frame = self._pending
+            if frame is None:
+                self.msleep(20)
+                continue
+            self._pending = None
+            try:
+                from vision_microservice import main_vision_service as vms
+
+                info = vms.inspect_face_frame(frame, compute_embedding=False)
+                fh, fw = frame.shape[:2]
+                self.inspected.emit(info, fw, fh)
+            except Exception:
+                self.msleep(40)
+
+
+_GUIDED_POSES: tuple[tuple[str, str], ...] = (
+    ("frontal", "Look straight at the camera"),
+    ("left", "Turn head slightly LEFT (~20–30°)"),
+    ("right", "Turn head slightly RIGHT (~20–30°)"),
+    ("up", "Tilt chin slightly UP"),
+    ("down", "Tilt chin slightly DOWN"),
+)
 
 
 class BiometricMatrixView(QWidget):
@@ -248,12 +353,18 @@ class BiometricMatrixView(QWidget):
         self._enrolled_people: List[Dict[str, Any]] = []
         self._upload_entries: List[Dict[str, Any]] = []
         self._unknown_paths: List[str] = []
+        self._unknown_clusters: List[Dict[str, Any]] = []
+        self._guided_active = False
+        self._guided_step = 0
+        self._guided_hold_ticks = 0
+        self._inspect_worker = _FaceInspectWorker(self)
+        self._inspect_worker.inspected.connect(self._on_inspection_ready)
 
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self._build_ui()
 
         self._preview_timer = QTimer(self)
-        self._preview_timer.setInterval(80)
+        self._preview_timer.setInterval(33)
         self._preview_timer.timeout.connect(self._on_preview_tick)
 
         if auto_init:
@@ -300,8 +411,10 @@ class BiometricMatrixView(QWidget):
 
         # Cinema Scanner Frame
         cam_frame = QFrame()
+        cam_frame.setObjectName("bioCamFrame")
         cam_frame.setStyleSheet(
-            f"QFrame {{ background: {COLOR_BG}; border: 1px solid rgba(255, 255, 255, 0.08); }}"
+            f"QFrame#bioCamFrame {{ background: {COLOR_BG}; "
+            f"border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 2px; }}"
         )
         cf_lay = QVBoxLayout(cam_frame)
         cf_lay.setContentsMargins(1, 1, 1, 1)
@@ -311,7 +424,7 @@ class BiometricMatrixView(QWidget):
 
         # 4-Column Telemetry Strip
         strip = QHBoxLayout()
-        strip.setSpacing(10)
+        strip.setSpacing(8)
         self.tile_sharp = self._make_stat_tile("SHARPNESS", "--", COLOR_PRIMARY)
         self.tile_pose = self._make_stat_tile("POSE ALIGN", "--", COLOR_TEXT_PRIMARY)
         self.tile_det = self._make_stat_tile("DET SCORE", "--", COLOR_SECONDARY)
@@ -320,70 +433,81 @@ class BiometricMatrixView(QWidget):
             strip.addWidget(box, stretch=1)
         l_lay.addLayout(strip)
 
-        # Inline Enrollment Bar
+        # Two-Row Enrollment Bar (prevents cramped combo box and overflow at 980px)
         enroll_bar = HudGlassFrame(corner_color=COLOR_PRIMARY, corner_alpha=180, corner_size=8, bg_alpha=150)
-        eb_lay = QHBoxLayout(enroll_bar)
-        eb_lay.setContentsMargins(14, 10, 14, 10)
-        eb_lay.setSpacing(10)
+        eb_root = QVBoxLayout(enroll_bar)
+        eb_root.setContentsMargins(12, 10, 12, 10)
+        eb_root.setSpacing(8)
 
+        id_row = QHBoxLayout()
+        id_row.setSpacing(10)
         lbl_id = QLabel("TARGET IDENTITY")
         lbl_id.setStyleSheet(
-            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.4px; color: {COLOR_TEXT_MUTED};"
+            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.2px; color: {COLOR_TEXT_MUTED};"
         )
-        eb_lay.addWidget(lbl_id)
+        id_row.addWidget(lbl_id)
 
         self.name_combo = QComboBox()
         self.name_combo.setEditable(True)
         self.name_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         if self.name_combo.lineEdit() is not None:
-            self.name_combo.lineEdit().setPlaceholderText("Enter name or choose existing...")
-        self.name_combo.setStyleSheet(
-            f"QComboBox {{ background: rgba(7, 9, 13, 0.85); color: {COLOR_TEXT_PRIMARY}; "
-            f"border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 2px; padding: 6px 10px; "
-            f"font-size: 12px; }}"
-            f"QComboBox QAbstractItemView {{ background: #0E121A; color: {COLOR_TEXT_PRIMARY}; "
-            f"selection-background-color: rgba(56, 189, 248, 0.25); }}"
-        )
-        eb_lay.addWidget(self.name_combo, stretch=1)
+            self.name_combo.lineEdit().setPlaceholderText("Enter name or choose existing identity...")
+        id_row.addWidget(self.name_combo, stretch=1)
+        eb_root.addLayout(id_row)
+
+        eb_lay = QHBoxLayout()
+        eb_lay.setSpacing(6)
 
         self.preview_btn = QPushButton("▶ PREVIEW")
         self.preview_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.preview_btn.clicked.connect(self._toggle_camera_preview)
-        eb_lay.addWidget(self.preview_btn)
+        eb_lay.addWidget(self.preview_btn, stretch=1)
 
         self.capture_btn = QPushButton("CAPTURE + ENROLL")
         self.capture_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.capture_btn.setEnabled(False)
+        self.capture_btn.setToolTip("Start preview and lock a clear face to enroll")
         self.capture_btn.setStyleSheet(
             f"QPushButton {{ background: {COLOR_PRIMARY}; color: {COLOR_ON_PRIMARY}; "
-            f"border: none; border-radius: 2px; padding: 8px 14px; font-family: {FONT_MONO}; "
-            f"font-size: 10px; font-weight: 700; letter-spacing: 1px; }}"
+            f"border: none; border-radius: 2px; padding: 7px 12px; font-family: {FONT_MONO}; "
+            f"font-size: 10px; font-weight: 700; letter-spacing: 0.8px; }}"
             f"QPushButton:hover {{ background: {COLOR_PRIMARY_HOVER}; }}"
-            f"QPushButton:disabled {{ background: rgba(255, 255, 255, 0.06); color: {COLOR_TEXT_MUTED}; }}"
+            f"QPushButton:disabled {{ background: rgba(255, 255, 255, 0.06); color: {COLOR_OFFLINE}; "
+            f"border: 1px solid rgba(148, 163, 184, 0.16); }}"
         )
         self.capture_btn.clicked.connect(self._capture_and_enroll)
-        eb_lay.addWidget(self.capture_btn)
+        eb_lay.addWidget(self.capture_btn, stretch=1)
+
+        self.guided_btn = QPushButton("5-POSE WIZARD")
+        self.guided_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.guided_btn.setToolTip("Auto-capture frontal, left, right, up, and down poses once sharp")
+        self.guided_btn.clicked.connect(self._toggle_guided_enrollment)
+        eb_lay.addWidget(self.guided_btn, stretch=1)
 
         upload_btn = QPushButton("UPLOAD PHOTOS")
         upload_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         upload_btn.clicked.connect(self._choose_upload_photos)
-        eb_lay.addWidget(upload_btn)
+        eb_lay.addWidget(upload_btn, stretch=1)
+        eb_root.addLayout(eb_lay)
 
         l_lay.addWidget(enroll_bar)
-        body.addWidget(left, stretch=62)
+        body.addWidget(left, stretch=60)
 
-        # Right Identity Roster (38%)
+        # Right Identity Roster (40%)
         right_card = HudGlassFrame(corner_color=COLOR_PRIMARY, corner_alpha=185, corner_size=9, bg_alpha=150)
+        right_card.setMinimumWidth(290)
         r_lay = QVBoxLayout(right_card)
-        r_lay.setContentsMargins(16, 14, 16, 14)
-        r_lay.setSpacing(10)
+        r_lay.setContentsMargins(14, 12, 14, 12)
+        r_lay.setSpacing(8)
 
-        # Tab Switchers
         tab_row = QHBoxLayout()
-        tab_row.setSpacing(6)
-        self.tab_known_btn = QPushButton("KNOWN IDENTITIES [0]")
-        self.tab_unknown_btn = QPushButton("UNASSIGNED CAPTURES [0]")
-        self.tab_upload_btn = QPushButton("UPLOAD QUEUE [0]")
+        tab_row.setSpacing(4)
+        self.tab_known_btn = QPushButton("KNOWN [0]")
+        self.tab_known_btn.setToolTip("Enrolled Known Identities")
+        self.tab_unknown_btn = QPushButton("UNKNOWN [0]")
+        self.tab_unknown_btn.setToolTip("Unassigned Unknown Face Captures")
+        self.tab_upload_btn = QPushButton("UPLOADS [0]")
+        self.tab_upload_btn.setToolTip("Queued Photo Uploads")
         for idx, tb in enumerate((self.tab_known_btn, self.tab_unknown_btn, self.tab_upload_btn)):
             tb.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
             tb.clicked.connect(lambda _=False, i=idx: self._switch_roster_tab(i))
@@ -422,11 +546,11 @@ class BiometricMatrixView(QWidget):
         rf_row.addWidget(zero_lbl)
         r_lay.addLayout(rf_row)
 
-        body.addWidget(right_card, stretch=38)
+        body.addWidget(right_card, stretch=40)
         root.addLayout(body, stretch=1)
 
         # Status Footer Banner
-        self.status_banner = QLabel("Ready — SCRFD-10GF + ArcFace-R50 (0 MB GPU VRAM).")
+        self.status_banner = QLabel("Ready — Offline Biometric Engine (Multi-Model + FIQA + Head Pose).")
         self.status_banner.setStyleSheet(
             f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1px; color: {COLOR_TEXT_SECONDARY};"
         )
@@ -545,6 +669,11 @@ class BiometricMatrixView(QWidget):
         )
         promote_btn.clicked.connect(self._promote_selected_unknowns)
         lay.addWidget(promote_btn)
+
+        promote_cluster_btn = QPushButton("⊕ PROMOTE BEST OF VISITOR CLUSTER")
+        promote_cluster_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        promote_cluster_btn.clicked.connect(self._promote_best_cluster)
+        lay.addWidget(promote_cluster_btn)
         return tab
 
     def _build_upload_tab(self) -> QWidget:
@@ -693,7 +822,7 @@ class BiometricMatrixView(QWidget):
         prev_typed = self._target_person_name()
 
         self._enrolled_people = people
-        self.tab_known_btn.setText(f"KNOWN IDENTITIES [{len(people)}]")
+        self.tab_known_btn.setText(f"KNOWN [{len(people)}]")
 
         self.name_combo.blockSignals(True)
         self.name_combo.clear()
@@ -706,9 +835,10 @@ class BiometricMatrixView(QWidget):
         self.people_list.clear()
         restore_row = 0
         for idx, entry in enumerate(people):
+            weak_tag = "  [LOW-RES]" if entry.get("weak_profile") else ""
             label = (
                 f"{str(entry['name']).upper()}   //   {entry['count']} SAMPLE"
-                f"{'S' if entry['count'] != 1 else ''}"
+                f"{'S' if entry['count'] != 1 else ''}{weak_tag}"
             )
             item = QListWidgetItem(label)
             if entry["files"]:
@@ -748,7 +878,7 @@ class BiometricMatrixView(QWidget):
             paths = self._scan_unknown_faces_fallback(limit=60)
 
         self._unknown_paths = paths
-        self.tab_unknown_btn.setText(f"UNASSIGNED CAPTURES [{len(paths)}]")
+        self.tab_unknown_btn.setText(f"UNKNOWN [{len(paths)}]")
         self.unknown_grid.clear()
         for fpath in paths:
             fname = os.path.basename(fpath)
@@ -784,23 +914,34 @@ class BiometricMatrixView(QWidget):
                 cam_idx = int(config.get("vision", "camera_index", 0))
                 cap_w = int(config.get("vision", "capture_width", 1280))
                 cap_h = int(config.get("vision", "capture_height", 720))
+                cam_backend = str(config.get("vision", "camera_backend", "auto"))
                 self._local_camera = CameraManager(
-                    camera_index=cam_idx, target_width=cap_w, target_height=cap_h
+                    camera_index=cam_idx,
+                    target_width=cap_w,
+                    target_height=cap_h,
+                    backend=cam_backend,
                 )
                 if not self._local_camera.open():
                     self._local_camera = None
                     self._set_status(f"Could not open camera index {cam_idx}.", "err")
                     return
 
+            self.scanner_label.set_display_options_from_config()
             self._tick_counter = 0
+            if not self._inspect_worker.isRunning():
+                self._inspect_worker = _FaceInspectWorker(self)
+                self._inspect_worker.inspected.connect(self._on_inspection_ready)
+                self._inspect_worker.start()
             self._preview_timer.start()
             self.preview_btn.setText("⏸ PAUSE")
-            self._set_status("Biometric camera preview active.", "ok")
+            self._set_status("Biometric camera preview active (async scanner).", "ok")
         except Exception as exc:
             self._set_status(f"Failed to start preview: {exc}", "err")
 
     def _stop_local_camera(self) -> None:
         self._preview_timer.stop()
+        self._guided_active = False
+        self._inspect_worker.stop()
         if self._local_camera is not None:
             try:
                 self._local_camera.close()
@@ -811,9 +952,27 @@ class BiometricMatrixView(QWidget):
     def stop_preview(self) -> None:
         self._stop_local_camera()
         self.preview_btn.setText("▶ PREVIEW")
+        self.guided_btn.setText("5-POSE WIZARD")
         self.capture_btn.setEnabled(False)
         self.scanner_label.set_idle()
         self.quality_gate_lbl.setText("QUALITY GATE: STANDBY")
+
+    def _toggle_guided_enrollment(self) -> None:
+        if self._guided_active:
+            self._guided_active = False
+            self.guided_btn.setText("5-POSE WIZARD")
+            self._set_status("Guided 5-pose capture cancelled.", "neutral")
+            return
+        if not self._target_person_name():
+            self._set_status("Enter a target identity name before starting 5-pose capture.", "warn")
+            return
+        if not self._preview_timer.isActive():
+            self.start_preview()
+        self._guided_active = True
+        self._guided_step = 0
+        self._guided_hold_ticks = 0
+        self.guided_btn.setText("STOP WIZARD")
+        self._set_status(f"Step 1/5: {_GUIDED_POSES[0][1]}", "warn")
 
     def _on_preview_tick(self) -> None:
         try:
@@ -827,43 +986,86 @@ class BiometricMatrixView(QWidget):
                 ok, frame = self._local_camera.read_frame()
                 if ok and frame is not None:
                     raw_frame = frame
-
-            if raw_frame is None:
+            if raw_frame is None or raw_frame is self._last_raw_frame:
                 return
 
             self._last_raw_frame = raw_frame
             fh, fw = raw_frame.shape[:2]
             self._tick_counter += 1
-            if self._tick_counter % 2 == 1 or self._last_inspection is None:
-                self._last_inspection = vms.inspect_face_frame(raw_frame, compute_embedding=False)
+            if self._tick_counter % 3 == 1:
+                self._inspect_worker.submit(raw_frame.copy())
 
-            info = self._last_inspection
-            pixmap = _bgr_to_pixmap(raw_frame, self.scanner_label.width(), self.scanner_label.height())
-            self.scanner_label.setPixmap(pixmap)
-            self.scanner_label.set_scan_overlay(info, fw, fh, True)
-
-            if info is not None and info.best_box is not None:
-                sharp_pct = min(100, int(round((info.sharpness / 150.0) * 100.0)))
-                self.tile_sharp[1].setText(f"{sharp_pct}%")
-                self.tile_det[1].setText(f"{info.det_score:.2f}")
-                self.tile_pose[1].setText("OPTIMAL" if info.high_quality else ("OK" if info.acceptable else "ALIGN"))
-                gate = "PASS" if info.high_quality else ("ACCEPTABLE" if info.acceptable else "HOLD")
-                g_col = COLOR_SUCCESS if info.high_quality else (COLOR_SECONDARY if info.acceptable else COLOR_ERROR)
-                self.quality_gate_lbl.setText(f"QUALITY GATE: {gate}")
-                self.quality_gate_lbl.setStyleSheet(
-                    f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.5px; color: {g_col};"
-                )
-                self.capture_btn.setEnabled(bool(info.acceptable))
-                self._set_status(info.status_text, "ok" if info.high_quality else ("warn" if info.acceptable else "err"))
-            else:
-                self.tile_sharp[1].setText("--")
-                self.tile_det[1].setText("--")
-                self.tile_pose[1].setText("NO FACE")
-                self.quality_gate_lbl.setText("QUALITY GATE: SCANNING")
-                self.capture_btn.setEnabled(False)
-                self._set_status(info.status_text if info else "No face detected", "warn")
+            self.scanner_label.set_frame_bgr(raw_frame)
+            self.scanner_label.set_scan_overlay(self._last_inspection, fw, fh, True)
         except Exception as exc:
             self._set_status(f"Preview error: {exc}", "warn")
+
+    def _on_inspection_ready(self, info: Any, fw: int, fh: int) -> None:
+        self._last_inspection = info
+        self.scanner_label.set_scan_overlay(info, fw, fh, True)
+        if info is not None and info.best_box is not None:
+            sharp_pct = min(100, int(round((info.sharpness / 150.0) * 100.0)))
+            fiqa = float(getattr(info, "fiqa_score", 0.0))
+            pose = str(getattr(info, "pose_bucket", "frontal")).upper()
+            self.tile_sharp[1].setText(f"{sharp_pct}% · Q{fiqa:.2f}")
+            self.tile_det[1].setText(f"{info.det_score:.2f}")
+            self.tile_pose[1].setText(pose if getattr(info, "pose_yaw", None) is not None else ("OK" if info.acceptable else "ALIGN"))
+            gate = "PASS" if info.high_quality else ("ACCEPTABLE" if info.acceptable else "HOLD")
+            g_col = COLOR_SUCCESS if info.high_quality else (COLOR_SECONDARY if info.acceptable else COLOR_ERROR)
+            self.quality_gate_lbl.setText(f"QUALITY GATE: {gate}")
+            self.quality_gate_lbl.setStyleSheet(
+                f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.5px; color: {g_col};"
+            )
+            self.capture_btn.setEnabled(bool(info.acceptable))
+            if self._guided_active:
+                self._tick_guided_wizard(info)
+            else:
+                self._set_status(info.status_text, "ok" if info.high_quality else ("warn" if info.acceptable else "err"))
+        else:
+            self.tile_sharp[1].setText("--")
+            self.tile_det[1].setText("--")
+            self.tile_pose[1].setText("NO FACE")
+            self.quality_gate_lbl.setText("QUALITY GATE: SCANNING")
+            self.capture_btn.setEnabled(False)
+            self._guided_hold_ticks = 0
+            if not self._guided_active:
+                self._set_status(info.status_text if info else "No face detected", "warn")
+
+    def _tick_guided_wizard(self, info: Any) -> None:
+        if self._guided_step >= len(_GUIDED_POSES) or self._last_raw_frame is None:
+            return
+        target_pose, prompt = _GUIDED_POSES[self._guided_step]
+        cur_pose = str(getattr(info, "pose_bucket", "frontal"))
+        pose_ok = (getattr(info, "pose_yaw", None) is None) or (cur_pose == target_pose)
+        if info.acceptable and pose_ok:
+            self._guided_hold_ticks += 1
+            self._set_status(
+                f"Step {self._guided_step + 1}/{len(_GUIDED_POSES)} ({target_pose}): Hold steady... ({self._guided_hold_ticks}/3)",
+                "ok",
+            )
+            if self._guided_hold_ticks >= 3:
+                self._guided_hold_ticks = 0
+                name = self._target_person_name()
+                try:
+                    from vision_microservice import main_vision_service as vms
+
+                    vms.enroll_face_from_bgr(name, self._last_raw_frame, source_tag=target_pose, require_sharp=True)
+                    self._guided_step += 1
+                    self._refresh_known_people()
+                    self._refresh_db_size()
+                    self.name_combo.setEditText(name)
+                    if self._guided_step >= len(_GUIDED_POSES):
+                        self._guided_active = False
+                        self.guided_btn.setText("5-POSE WIZARD")
+                        self._set_status(f"5-pose enrollment complete for '{name}'!", "ok")
+                    else:
+                        nxt_prompt = _GUIDED_POSES[self._guided_step][1]
+                        self._set_status(f"Captured! Step {self._guided_step + 1}/5: {nxt_prompt}", "warn")
+                except Exception as exc:
+                    self._set_status(f"Retry {target_pose}: {exc}", "warn")
+        else:
+            self._guided_hold_ticks = 0
+            self._set_status(f"Step {self._guided_step + 1}/5: {prompt} (current={cur_pose})", "warn")
 
     def _stop_local_camera_only(self) -> None:
         if self._local_camera is not None:
@@ -919,7 +1121,7 @@ class BiometricMatrixView(QWidget):
                 item.setIcon(_load_thumbnail_icon(fpath, size=52))
                 item.setToolTip(fpath)
                 self.upload_list.addItem(item)
-            self.tab_upload_btn.setText(f"UPLOAD QUEUE [{len(self._upload_entries)}]")
+            self.tab_upload_btn.setText(f"UPLOADS [{len(self._upload_entries)}]")
             self._switch_roster_tab(2)
         except Exception as exc:
             self._set_status(f"Failed inspecting photo: {exc}", "err")
@@ -929,7 +1131,7 @@ class BiometricMatrixView(QWidget):
     def _clear_upload_queue(self) -> None:
         self._upload_entries.clear()
         self.upload_list.clear()
-        self.tab_upload_btn.setText("UPLOAD QUEUE [0]")
+        self.tab_upload_btn.setText("UPLOADS [0]")
         self.enroll_upload_btn.setEnabled(False)
 
     def _enroll_uploaded_photos(self) -> None:
@@ -999,6 +1201,36 @@ class BiometricMatrixView(QWidget):
         except Exception as exc:
             self._set_status(str(exc), "err")
             QMessageBox.warning(self, "Promote Capture", str(exc))
+
+    def _promote_best_cluster(self) -> None:
+        paths = self._selected_unknown_paths()
+        name = self._target_person_name()
+        if not name:
+            self._set_status("Enter a target identity name first.", "warn")
+            return
+        try:
+            from vision_microservice import main_vision_service as vms
+
+            clusters = vms.list_unknown_face_clusters()
+            if not clusters:
+                self._set_status("No unknown face clusters available.", "warn")
+                return
+            chosen = clusters[0]
+            if paths:
+                selected_set = {os.path.abspath(p) for p in paths}
+                for cl in clusters:
+                    if any(os.path.abspath(f) in selected_set for f in cl["files"]):
+                        chosen = cl
+                        break
+            res = vms.promote_unknown_cluster(name, chosen["files"], max_pick=5)
+            self.refresh_all_data()
+            self.name_combo.setEditText(name)
+            self._set_status(
+                f"Promoted {len(res['promoted'])} best diverse shot(s) from Visitor #{chosen['cluster_id']} to '{name}'.",
+                "ok" if res["promoted"] else "warn",
+            )
+        except Exception as exc:
+            self._set_status(str(exc), "err")
 
     def _delete_selected_unknowns(self) -> None:
         paths = self._selected_unknown_paths()

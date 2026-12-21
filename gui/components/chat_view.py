@@ -1,7 +1,8 @@
 """CyberLife FUI Dialogue Stream (Screen 2 Left Column).
 
-Preserves the complete streaming, markdown, code-card, and system-notice API
-while adopting the smoked-glass corner-bracket aesthetic from Project Dhatri.
+Fixes unscoped QFrame stylesheet cascades so borders/padding never leak onto
+child QLabels, enforces PlainText rendering on code/user blocks, and uses
+current Split-Brain SQLite FTS5 + sqlite-vec terminology.
 """
 
 from __future__ import annotations
@@ -28,7 +29,6 @@ from gui.components.fui_widgets import HudGlassFrame
 from gui.styles import (
     COLOR_BG,
     COLOR_PRIMARY,
-    COLOR_SECONDARY,
     COLOR_TEXT_MUTED,
     COLOR_TEXT_PRIMARY,
     COLOR_TEXT_SECONDARY,
@@ -43,21 +43,22 @@ class CodeCardWidget(QFrame):
 
     def __init__(self, code_text: str, language: str = "CODE", parent=None) -> None:
         super().__init__(parent)
+        self.setObjectName("codeCard")
         self.code_text = code_text.strip()
         self.setStyleSheet(
-            f"QFrame {{ background-color: {COLOR_BG}; "
-            f"border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 2px; }}"
+            f"QFrame#codeCard {{ background-color: {COLOR_BG}; "
+            f"border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 2px; }}"
         )
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 10)
         layout.setSpacing(6)
 
         hdr = QHBoxLayout()
-        hdr.setContentsMargins(0, 0, 0, 6)
+        hdr.setContentsMargins(0, 0, 0, 2)
         lang_badge = QLabel(f"{language.upper() if language else 'CODE'} // SNIPPET")
         lang_badge.setStyleSheet(
             f"color: {COLOR_TEXT_MUTED}; font-family: {FONT_MONO}; "
-            f"font-size: 10px; font-weight: 600; letter-spacing: 1.2px;"
+            f"font-size: 10px; font-weight: 600; letter-spacing: 1.2px; border: none;"
         )
         hdr.addWidget(lang_badge)
         hdr.addStretch(1)
@@ -82,12 +83,13 @@ class CodeCardWidget(QFrame):
         layout.addWidget(divider)
 
         code_lbl = QLabel()
+        code_lbl.setTextFormat(Qt.TextFormat.PlainText)
         code_lbl.setWordWrap(True)
         code_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         code_lbl.setText(self.code_text)
         code_lbl.setStyleSheet(
             f"color: {COLOR_TEXT_SECONDARY}; font-family: {FONT_MONO}; "
-            f"font-size: 11px; line-height: 1.45; padding-top: 4px;"
+            f"font-size: 11px; padding-top: 2px; border: none;"
         )
         layout.addWidget(code_lbl)
 
@@ -106,9 +108,10 @@ class UserMessageWidget(QWidget):
         layout.setContentsMargins(2, 4, 2, 4)
 
         card = QFrame()
+        card.setObjectName("userCard")
         card.setStyleSheet(
-            "QFrame { background-color: rgba(255, 255, 255, 0.03); "
-            "border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 2px; }"
+            "QFrame#userCard { background-color: rgba(255, 255, 255, 0.03); "
+            "border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 2px; }"
         )
         c_lay = QVBoxLayout(card)
         c_lay.setContentsMargins(14, 10, 14, 10)
@@ -116,9 +119,10 @@ class UserMessageWidget(QWidget):
 
         hdr = QHBoxLayout()
         sender_lbl = QLabel(sender.upper())
+        sender_lbl.setTextFormat(Qt.TextFormat.PlainText)
         sender_lbl.setStyleSheet(
             f"color: {COLOR_TEXT_PRIMARY}; font-family: {FONT_MONO}; "
-            f"font-size: 10px; font-weight: 600; letter-spacing: 1.4px;"
+            f"font-size: 10px; font-weight: 600; letter-spacing: 1.4px; border: none;"
         )
         hdr.addWidget(sender_lbl)
         hdr.addStretch(1)
@@ -126,16 +130,18 @@ class UserMessageWidget(QWidget):
         time_str = timestamp or datetime.datetime.now().strftime("%H:%M:%S")
         meta_lbl = QLabel(time_str)
         meta_lbl.setStyleSheet(
-            f"color: {COLOR_TEXT_MUTED}; font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1px;"
+            f"color: {COLOR_TEXT_MUTED}; font-family: {FONT_MONO}; font-size: 10px; "
+            f"letter-spacing: 1px; border: none;"
         )
         hdr.addWidget(meta_lbl)
         c_lay.addLayout(hdr)
 
-        text_lbl = QLabel(html.escape(text))
+        text_lbl = QLabel(text)
+        text_lbl.setTextFormat(Qt.TextFormat.PlainText)
         text_lbl.setWordWrap(True)
         text_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         text_lbl.setStyleSheet(
-            f"color: {COLOR_TEXT_PRIMARY}; font-family: {FONT_BODY}; font-size: 13px; line-height: 1.5;"
+            f"color: {COLOR_TEXT_PRIMARY}; font-family: {FONT_BODY}; font-size: 13px; border: none;"
         )
         c_lay.addWidget(text_lbl)
 
@@ -153,14 +159,15 @@ class AiMessageWidget(QWidget):
         layout.setContentsMargins(2, 4, 2, 4)
 
         bubble_container = QFrame()
+        bubble_container.setObjectName("aiBubble")
         bubble_container.setStyleSheet(
-            f"QFrame {{ background-color: rgba(7, 9, 13, 0.65); "
+            f"QFrame#aiBubble {{ background-color: rgba(7, 9, 13, 0.72); "
             f"border: 1px solid rgba(255, 255, 255, 0.06); "
             f"border-left: 2px solid {COLOR_PRIMARY}; border-radius: 2px; }}"
         )
         self.bubble_layout = QVBoxLayout(bubble_container)
-        self.bubble_layout.setContentsMargins(14, 12, 14, 12)
-        self.bubble_layout.setSpacing(8)
+        self.bubble_layout.setContentsMargins(14, 11, 14, 11)
+        self.bubble_layout.setSpacing(7)
 
         hdr = QHBoxLayout()
         hdr.setContentsMargins(0, 0, 0, 0)
@@ -168,14 +175,15 @@ class AiMessageWidget(QWidget):
         name_label = QLabel("DHATRI")
         name_label.setStyleSheet(
             f"color: {COLOR_PRIMARY}; font-family: {FONT_MONO}; font-size: 10px; "
-            f"font-weight: 700; letter-spacing: 1.6px;"
+            f"font-weight: 700; letter-spacing: 1.6px; border: none;"
         )
         hdr.addWidget(name_label)
 
         time_str = timestamp or datetime.datetime.now().strftime("%H:%M:%S")
         meta_label = QLabel(time_str)
         meta_label.setStyleSheet(
-            f"color: {COLOR_TEXT_MUTED}; font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1px;"
+            f"color: {COLOR_TEXT_MUTED}; font-family: {FONT_MONO}; font-size: 10px; "
+            f"letter-spacing: 1px; border: none;"
         )
         hdr.addWidget(meta_label)
         hdr.addStretch(1)
@@ -196,12 +204,13 @@ class AiMessageWidget(QWidget):
         self._stream_label = None
         if streaming:
             self._stream_label = QLabel()
+            self._stream_label.setTextFormat(Qt.TextFormat.RichText)
             self._stream_label.setWordWrap(True)
             self._stream_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             self._stream_label.setStyleSheet(
-                f"color: {COLOR_TEXT_SECONDARY}; font-family: {FONT_BODY}; font-size: 13px; line-height: 1.5;"
+                f"color: {COLOR_TEXT_SECONDARY}; font-family: {FONT_BODY}; font-size: 13px; border: none;"
             )
-            self._stream_label.setText(self._raw_text)
+            self._stream_label.setText(html.escape(self._raw_text).replace("\n", "<br>"))
             self.bubble_layout.addWidget(self._stream_label)
         else:
             self._render_content(self.bubble_layout, self._raw_text)
@@ -229,8 +238,10 @@ class AiMessageWidget(QWidget):
 
         if not matches:
             lbl = QLabel()
+            lbl.setTextFormat(Qt.TextFormat.RichText)
             lbl.setWordWrap(True)
             lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            lbl.setStyleSheet("border: none;")
             lbl.setText(self._format_markdown_prose(text))
             bubble_layout.addWidget(lbl)
             return
@@ -240,8 +251,10 @@ class AiMessageWidget(QWidget):
             prose = text[last_idx:start]
             if prose.strip():
                 lbl = QLabel()
+                lbl.setTextFormat(Qt.TextFormat.RichText)
                 lbl.setWordWrap(True)
                 lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                lbl.setStyleSheet("border: none;")
                 lbl.setText(self._format_markdown_prose(prose))
                 bubble_layout.addWidget(lbl)
 
@@ -253,8 +266,10 @@ class AiMessageWidget(QWidget):
         remaining = text[last_idx:]
         if remaining.strip():
             lbl = QLabel()
+            lbl.setTextFormat(Qt.TextFormat.RichText)
             lbl.setWordWrap(True)
             lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            lbl.setStyleSheet("border: none;")
             lbl.setText(self._format_markdown_prose(remaining))
             bubble_layout.addWidget(lbl)
 
@@ -265,7 +280,7 @@ class AiMessageWidget(QWidget):
         s = re.sub(
             r"`([^`]+)`",
             rf'<code style="background: rgba(56, 189, 248, 0.12); color: {COLOR_PRIMARY}; '
-            rf'padding: 1px 5px; border-radius: 2px; font-family: JetBrains Mono, Consolas, monospace; font-size: 12px;">\1</code>',
+            rf'padding: 1px 5px; font-family: Cascadia Mono, Consolas, monospace; font-size: 12px;">\1</code>',
             s,
         )
         lines = s.split("\n")
@@ -282,7 +297,10 @@ class AiMessageWidget(QWidget):
             else:
                 formatted_lines.append(line)
         joined = "<br>".join(formatted_lines)
-        return f"<div style='color: {COLOR_TEXT_SECONDARY}; font-size: 13px; line-height: 1.5;'>{joined}</div>"
+        return (
+            f"<div style='color: {COLOR_TEXT_SECONDARY}; font-size: 13px; "
+            f"line-height: 150%;'>{joined}</div>"
+        )
 
     def _copy_to_clipboard(self, text: str, btn: QPushButton) -> None:
         QApplication.clipboard().setText(text)
@@ -299,11 +317,12 @@ class SystemNoticeWidget(QWidget):
         layout.setContentsMargins(4, 2, 4, 2)
 
         pill = QLabel(f"{icon}  {text}")
+        pill.setTextFormat(Qt.TextFormat.PlainText)
         pill.setWordWrap(True)
         pill.setStyleSheet(
             f"background-color: rgba(255, 255, 255, 0.025); color: {COLOR_TEXT_MUTED}; "
             f"border: 1px solid rgba(255, 255, 255, 0.06); border-radius: 2px; "
-            f"padding: 4px 10px; font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 0.5px;"
+            f"padding: 4px 10px; font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 0.4px;"
         )
         layout.addWidget(pill, stretch=1)
 
@@ -318,12 +337,13 @@ class ThinkingWidget(QWidget):
         layout.setSpacing(8)
 
         dot = QLabel("◈")
-        dot.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 13px;")
+        dot.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 13px; border: none;")
         layout.addWidget(dot)
 
         self.status_label = QLabel("COGNITIVE_CORE // SYNTHESIZING...")
         self.status_label.setStyleSheet(
-            f"color: {COLOR_PRIMARY}; font-family: {FONT_MONO}; font-size: 11px; letter-spacing: 1px;"
+            f"color: {COLOR_PRIMARY}; font-family: {FONT_MONO}; font-size: 11px; "
+            f"letter-spacing: 1px; border: none;"
         )
         layout.addWidget(self.status_label)
         layout.addStretch(1)
@@ -350,14 +370,14 @@ class ChatView(HudGlassFrame):
     def __init__(self, parent=None) -> None:
         super().__init__(corner_color=COLOR_PRIMARY, corner_alpha=180, corner_size=9, bg_alpha=145, parent=parent)
         self.setObjectName("chatView")
+        self.setMinimumWidth(260)
 
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(16, 14, 16, 14)
-        main_layout.setSpacing(10)
+        main_layout.setContentsMargins(14, 12, 14, 12)
+        main_layout.setSpacing(9)
 
-        # Panel Header
         hdr = QHBoxLayout()
-        hdr.setContentsMargins(0, 0, 0, 6)
+        hdr.setContentsMargins(0, 0, 0, 4)
         title = QLabel("DIALOGUE STREAM")
         title.setStyleSheet(
             f"font-family: {FONT_DISPLAY}; font-size: 13px; font-weight: 600; "
@@ -366,9 +386,9 @@ class ChatView(HudGlassFrame):
         hdr.addWidget(title)
         hdr.addStretch(1)
 
-        self.badge_lbl = QLabel("CHROMADB_T2")
+        self.badge_lbl = QLabel("SQLITE_VEC // FTS5")
         self.badge_lbl.setStyleSheet(
-            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.5px; color: {COLOR_PRIMARY};"
+            f"font-family: {FONT_MONO}; font-size: 10px; letter-spacing: 1.2px; color: {COLOR_PRIMARY};"
         )
         hdr.addWidget(self.badge_lbl)
         main_layout.addLayout(hdr)
@@ -378,10 +398,10 @@ class ChatView(HudGlassFrame):
         top_div.setStyleSheet("background: rgba(255, 255, 255, 0.08); border: none;")
         main_layout.addWidget(top_div)
 
-        # Scroll Area
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll_area.setStyleSheet("QScrollArea { background: transparent; border: none; }")
 
         self.container = QWidget()
@@ -389,12 +409,20 @@ class ChatView(HudGlassFrame):
         self.chat_layout = QVBoxLayout(self.container)
         self.chat_layout.setContentsMargins(2, 6, 4, 6)
         self.chat_layout.setSpacing(8)
+
+        self.empty_hint = QLabel("No messages yet.\nSay 'Dhatri' or enter a directive below.")
+        self.empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_hint.setWordWrap(True)
+        self.empty_hint.setStyleSheet(
+            f"color: {COLOR_TEXT_MUTED}; font-family: {FONT_MONO}; font-size: 11px; "
+            f"padding: 28px 16px;"
+        )
+        self.chat_layout.addWidget(self.empty_hint)
         self.chat_layout.addStretch(1)
 
         self.scroll_area.setWidget(self.container)
         main_layout.addWidget(self.scroll_area, stretch=1)
 
-        # Quick follow-up strip at bottom (matches Screen 2)
         bot_div = QFrame()
         bot_div.setFixedHeight(1)
         bot_div.setStyleSheet("background: rgba(255, 255, 255, 0.08); border: none;")
@@ -402,15 +430,19 @@ class ChatView(HudGlassFrame):
 
         footer_row = QHBoxLayout()
         footer_row.setContentsMargins(0, 4, 0, 0)
-        footer_row.setSpacing(8)
+        footer_row.setSpacing(6)
 
-        chip1 = QPushButton("+ MEMORY RECALL")
+        chip1 = QPushButton("+ MEMORY")
         chip1.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        chip1.clicked.connect(lambda: self.suggestion_clicked.emit("What do you remember about me and our recent context?"))
+        chip1.setToolTip("Recall stored local facts and recent context")
+        chip1.clicked.connect(
+            lambda: self.suggestion_clicked.emit("What do you remember about me and our recent context?")
+        )
         footer_row.addWidget(chip1)
 
-        chip2 = QPushButton("+ RE-SCAN OPTICS")
+        chip2 = QPushButton("+ OPTICS")
         chip2.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        chip2.setToolTip("Ask Dhatri to describe what is in the camera frame")
         chip2.clicked.connect(lambda: self.suggestion_clicked.emit("What can you see right now?"))
         footer_row.addWidget(chip2)
         footer_row.addStretch(1)
@@ -419,7 +451,7 @@ class ChatView(HudGlassFrame):
             btn.setStyleSheet(
                 f"QPushButton {{ background: rgba(255, 255, 255, 0.03); "
                 f"border: 1px solid rgba(255, 255, 255, 0.08); color: {COLOR_TEXT_SECONDARY}; "
-                f"border-radius: 2px; padding: 5px 10px; font-family: {FONT_MONO}; "
+                f"border-radius: 2px; padding: 5px 9px; font-family: {FONT_MONO}; "
                 f"font-size: 10px; letter-spacing: 0.8px; }}"
                 f"QPushButton:hover {{ color: {COLOR_PRIMARY}; border-color: rgba(56, 189, 248, 0.45); }}"
             )
@@ -443,6 +475,10 @@ class ChatView(HudGlassFrame):
         self.has_messages = False
         self._active_user_label = "USER"
 
+    def _hide_empty_hint(self) -> None:
+        if self.empty_hint is not None and not self.empty_hint.isHidden():
+            self.empty_hint.hide()
+
     def set_active_user_label(self, name: str | None) -> None:
         cleaned = (name or "").strip()
         self._active_user_label = cleaned.upper() if cleaned else "USER"
@@ -451,6 +487,7 @@ class ChatView(HudGlassFrame):
         if not token:
             return
         self.has_messages = True
+        self._hide_empty_hint()
         self.hide_thinking()
 
         if self.streaming_widget is None:
@@ -472,6 +509,7 @@ class ChatView(HudGlassFrame):
     def finish_ai_stream(self, text: str) -> None:
         self._stream_flush_timer.stop()
         self.hide_thinking()
+        self._hide_empty_hint()
         if self.streaming_widget is not None:
             self.streaming_widget.finalize_content(text)
             self.streaming_widget = None
@@ -490,6 +528,7 @@ class ChatView(HudGlassFrame):
 
     def add_user_message(self, text: str) -> None:
         self.has_messages = True
+        self._hide_empty_hint()
         w = UserMessageWidget(text, sender=self._active_user_label)
         idx = max(0, self.chat_layout.count() - 1)
         self.chat_layout.insertWidget(idx, w)
@@ -497,6 +536,7 @@ class ChatView(HudGlassFrame):
 
     def add_ai_message(self, text: str) -> None:
         self.has_messages = True
+        self._hide_empty_hint()
         self.hide_thinking()
         w = AiMessageWidget(text)
         idx = max(0, self.chat_layout.count() - 1)
@@ -504,13 +544,14 @@ class ChatView(HudGlassFrame):
         self._scroll_to_bottom()
 
     def add_system_notice(self, text: str, icon: str = "▪") -> None:
-        # Keep system notices subtle; do not force hero->multimodal switch unless messages exist
+        self._hide_empty_hint()
         w = SystemNoticeWidget(text, icon)
         idx = max(0, self.chat_layout.count() - 1)
         self.chat_layout.insertWidget(idx, w)
         self._scroll_to_bottom()
 
     def show_thinking(self) -> None:
+        self._hide_empty_hint()
         if self.thinking_widget is None:
             self.thinking_widget = ThinkingWidget()
             idx = max(0, self.chat_layout.count() - 1)
@@ -533,11 +574,13 @@ class ChatView(HudGlassFrame):
         for i in range(self.chat_layout.count()):
             item = self.chat_layout.itemAt(i)
             widget = item.widget() if item else None
-            if widget is not None:
+            if widget is not None and widget is not self.empty_hint:
                 items_to_remove.append(widget)
         for widget in items_to_remove:
             self.chat_layout.removeWidget(widget)
             widget.deleteLater()
+        if self.empty_hint is not None:
+            self.empty_hint.show()
         self.has_messages = False
 
     def stop_timers(self) -> None:

@@ -16,16 +16,18 @@ from PyQt6.QtWidgets import (
 )
 
 from config_manager import config
+from brain.router import redact_guard_command
 from gui.components.core_hud_view import CoreHudView
 from gui.components.diagnostics_dialog import DiagnosticsView
 from gui.components.face_enrollment_dialog import FaceEnrollmentDialog, BiometricMatrixView
 from gui.components.fui_widgets import FuiCanvasWidget
 from gui.components.header_bar import HeaderBar
 from gui.components.input_bar import InputBar
+from gui.components.master_auth_dialog import OwnerPasswordDialog
 from gui.components.settings_dialog import SettingsDialog
-from gui.components.visualizer_overlay import VisualizerOverlay
+from gui.service_state import ServiceStateStore, ServiceStatus
 from gui.styles import COLOR_PRIMARY, COLOR_SURFACE, COLOR_TEXT_PRIMARY, DARK_THEME_QSS
-from gui.telemetry import collect_hardware_telemetry
+from gui.telemetry import get_cached_hardware_telemetry
 from gui.threads.brain_thread import BrainThread
 from gui.threads.listen_thread import ListenThread
 from gui.threads.speak_thread import SpeakThread
@@ -70,6 +72,7 @@ class MainWindow(QMainWindow):
         self.header_bar.clear_chat_clicked.connect(self.handle_clear_chat)
         self.header_bar.diagnostics_clicked.connect(self._on_header_diagnostics_clicked)
         self.header_bar.settings_clicked.connect(self.show_settings)
+        self.header_bar.lock_clicked.connect(self._on_lock_pill_clicked)
         self.header_bar.core_clicked.connect(self.show_core)
         root_layout.addWidget(self.header_bar)
 
@@ -108,9 +111,12 @@ class MainWindow(QMainWindow):
             self.input_bar.auto_send_btn.setChecked(False)
         root_layout.addWidget(self.input_bar)
 
-        # Subtle legacy visualizer handle retained cleanly hidden (centerpiece handles live waveform)
-        self.visualizer = VisualizerOverlay(self.chat_view)
-        self.visualizer.hide()
+        # Removed hidden VisualizerOverlay (saved idle 60 FPS timer)
+        self.visualizer = None
+
+        # Unified Service Readiness State Store
+        self.service_states = ServiceStateStore(self)
+        self.service_states.state_changed.connect(self._on_service_state_changed)
 
         self._setup_shortcuts()
         self._setup_tray_icon()
@@ -120,8 +126,9 @@ class MainWindow(QMainWindow):
         self.video_thread = None
         self._active_vision_cam = config.get("vision", "camera_index", 0)
         self._active_vision_model = config.get("vision", "yolo_model", "yoloe-26m-seg.pt")
+        self._vision_online_announced = False
         self.listen_thread = None
-        self.current_listen_state = "WAKEWORD"
+        self.current_listen_state = "LOADING"
         self._active_brain_req_id = 0
         self._brain_busy = False
         self._barge_in_enabled = bool(config.get("audio", "barge_in_enabled", False))
@@ -143,19 +150,31 @@ class MainWindow(QMainWindow):
         self.brain_thread.request_complete.connect(self._on_brain_response_complete)
         self.brain_thread.request_cancelled.connect(self._on_brain_cancelled)
         self.brain_thread.request_error.connect(self._on_brain_error)
+        if hasattr(self.brain_thread, "password_required"):
+            self.brain_thread.password_required.connect(self._on_password_required)
         if hasattr(self.brain_thread, "reminder_due"):
             self.brain_thread.reminder_due.connect(self._on_brain_reminder_due)
+        if hasattr(self.brain_thread, "status_signal"):
+            self.brain_thread.status_signal.connect(
+                lambda st, det: self.service_states.set_state("brain", st, det)
+            )
         self.brain_thread.start()
 
         self.speak_thread = SpeakThread()
         self.speak_thread.speaking_started.connect(self._on_speaking_started)
         self.speak_thread.speaking_finished.connect(self._on_speaking_finished)
         self.speak_thread.speaking_rms.connect(self._on_speaking_rms)
-        self.speak_thread.start()
+        if hasattr(self.speak_thread, "status_signal"):
+            self.speak_thread.status_signal.connect(
+                lambda st, det: self.service_states.set_state("speak", st, det)
+            )
         if self.speak_thread.is_muted:
             self.header_bar.set_mute_checked(True)
+            self.service_states.set_state("speak", ServiceStatus.MUTED_LAZY, "Voice muted (deferred load)")
+        self.speak_thread.start()
 
         self.start_listen()
+        self._apply_all_service_states()
 
         # Live Telemetry Poller (1.5s)
         self._telemetry_timer = QTimer(self)
@@ -263,7 +282,37 @@ class MainWindow(QMainWindow):
         page_key = "core" if idx == 0 else ("diagnostics" if idx == 1 else "faces")
         self.header_bar.set_page_context(page_key, multimodal_active=multimodal)
 
+    def _apply_all_service_states(self) -> None:
+        snap = self.service_states.snapshot()
+        for sid, info in snap.items():
+            self.header_bar.set_service_state(sid, info.status, info.detail)
+        self.core_hud.apply_service_states(snap)
+        self.input_bar.set_brain_service_status(snap["brain"].status, snap["brain"].detail)
+        self.input_bar.set_listen_service_status(snap["listen"].status, snap["listen"].detail)
+
+    @pyqtSlot(str, str, str)
+    def _on_service_state_changed(self, service_id: str, status_val: str, detail: str) -> None:
+        self.header_bar.set_service_state(service_id, status_val, detail)
+        self.core_hud.apply_service_states(self.service_states.snapshot())
+        if service_id == "brain":
+            self.input_bar.set_brain_service_status(status_val, detail)
+        elif service_id == "listen":
+            self.input_bar.set_listen_service_status(status_val, detail)
+        elif service_id == "vision" and status_val == "online" and not self._vision_online_announced:
+            self._vision_online_announced = True
+            self.chat_view.add_system_notice("Optic stream online (live detections active)", "◈")
+        if self.workspace_stack.currentIndex() == 1:
+            self.diagnostics_view.refresh_diagnostics()
+
     def _refresh_live_telemetry(self) -> None:
+        b_diag = {}
+        if getattr(self, "brain_thread", None) and hasattr(self.brain_thread, "get_diagnostics"):
+            try:
+                b_diag = self.brain_thread.get_diagnostics() or {}
+            except Exception:
+                b_diag = {}
+        self.header_bar.update_identity_status(b_diag.get("master_guard") or {})
+
         idx = self.workspace_stack.currentIndex()
         if idx == 2:
             return
@@ -271,14 +320,7 @@ class MainWindow(QMainWindow):
             self.diagnostics_view.refresh_diagnostics()
             return
 
-        hw = collect_hardware_telemetry()
-        b_diag = {}
-        if getattr(self, "brain_thread", None) and hasattr(self.brain_thread, "get_diagnostics"):
-            try:
-                b_diag = self.brain_thread.get_diagnostics() or {}
-            except Exception:
-                b_diag = {}
-
+        hw = get_cached_hardware_telemetry()
         s_diag = {}
         if getattr(self, "speak_thread", None) and hasattr(self.speak_thread, "get_diagnostics"):
             try:
@@ -307,6 +349,7 @@ class MainWindow(QMainWindow):
             vision_broadcast=v_broadcast,
             listen_state=self.current_listen_state,
             ai_busy=self._is_ai_busy(),
+            service_states=self.service_states.snapshot(),
         )
 
     # --- Page Navigation (Core / Diagnostics / Biometric Matrix) ---
@@ -333,18 +376,20 @@ class MainWindow(QMainWindow):
         self.diagnostics_view.refresh_diagnostics()
 
     def show_face_enrollment(self) -> None:
-        from vision_microservice import main_vision_service as vms
-
-        if vms._face_engine is not None:
-            before = vms.list_enrolled_people()
-            self._last_faces_sig = [(p["name"], p["count"]) for p in before]
+        vms = sys.modules.get("vision_microservice.main_vision_service")
+        if vms is not None and getattr(vms, "_face_engine", None) is not None:
+            try:
+                before = vms.list_enrolled_people()
+                self._last_faces_sig = [(p["name"], p["count"]) for p in before]
+            except Exception:
+                self._last_faces_sig = None
         else:
             self._last_faces_sig = None
 
         self.workspace_stack.setCurrentIndex(2)
         self.input_bar.hide()
         self.biometric_view.refresh_all_data()
-        if vms.is_vision_active():
+        if vms is not None and vms.is_vision_active():
             self.biometric_view.start_preview()
         self._sync_workspace_mode()
 
@@ -382,13 +427,18 @@ class MainWindow(QMainWindow):
 
     def start_vision(self) -> None:
         self._active_vision_cam = config.get("vision", "camera_index", 0)
+        self._active_vision_backend = config.get("vision", "camera_backend", "auto")
         self._active_vision_model = config.get("vision", "yolo_model", "yoloe-26m-seg.pt")
+        self._vision_online_announced = False
+        self.service_states.set_state("vision", ServiceStatus.LOADING, "Starting camera & models...")
         if self.vision_panel and hasattr(self.vision_panel, "refresh_model_tag"):
             self.vision_panel.refresh_model_tag()
+            self.vision_panel.apply_display_options()
+            self.vision_panel.set_status_state("LOADING", "Starting camera & models...")
         if not self.video_thread or not self.video_thread.isRunning():
             self.video_thread = VideoThread()
-            self.video_thread.change_pixmap_signal.connect(self.vision_panel.update_image)
-            self.video_thread.status_signal.connect(self.vision_panel.set_status_state)
+            self.video_thread.frame_ready.connect(self._on_video_frame_ready)
+            self.video_thread.status_signal.connect(self._on_vision_status)
             self.video_thread.error_signal.connect(self._on_vision_error)
             self.video_thread.start()
 
@@ -401,15 +451,31 @@ class MainWindow(QMainWindow):
             if "yoloe" in str(self._active_vision_model).lower()
             else "YOLO26 + ArcFace"
         )
-        self.chat_view.add_system_notice(f"Optic stream engaged ({mode_label})", "◈")
+        self.chat_view.add_system_notice(f"Initializing optic stream ({mode_label})...", "◐")
+
+    @pyqtSlot(str, str)
+    def _on_vision_status(self, state: str, message: str) -> None:
+        self.vision_panel.set_status_state(state, message)
+        self.service_states.set_state("vision", state, message)
 
     @pyqtSlot(str)
     def _on_vision_error(self, message: str) -> None:
+        self.service_states.set_state("vision", ServiceStatus.ERROR, message)
         self.chat_view.add_system_notice(f"Vision: {message}", "!")
 
+    @pyqtSlot()
+    def _on_video_frame_ready(self) -> None:
+        if not self.video_thread or self.vision_window is not None:
+            return
+        pkt = self.video_thread.consume_latest_packet()
+        if pkt is not None:
+            self.vision_panel.update_frame_packet(pkt)
+
     def stop_vision(self) -> None:
+        self._vision_online_announced = False
         if self.vision_panel:
             self.vision_panel.set_offline_state()
+        self.service_states.set_state("vision", ServiceStatus.OFFLINE, "Optic pipeline stopped.")
 
         if self.vision_window:
             self.vision_window.close()
@@ -417,6 +483,7 @@ class MainWindow(QMainWindow):
 
         if self.video_thread:
             try:
+                self.video_thread.frame_ready.disconnect()
                 self.video_thread.change_pixmap_signal.disconnect()
                 self.video_thread.status_signal.disconnect()
                 self.video_thread.error_signal.disconnect()
@@ -431,9 +498,11 @@ class MainWindow(QMainWindow):
     def pop_out_vision(self) -> None:
         if self.video_thread:
             try:
-                self.video_thread.change_pixmap_signal.disconnect(self.vision_panel.update_image)
+                self.video_thread.frame_ready.disconnect(self._on_video_frame_ready)
             except Exception:
                 pass
+        if self.vision_panel and hasattr(self.vision_panel, "set_detached_state"):
+            self.vision_panel.set_detached_state(True)
         if not self.vision_window:
             self.vision_window = VisionWindow(thread=self.video_thread)
             self.vision_window.window_closed.connect(self._on_vision_window_closed)
@@ -441,12 +510,14 @@ class MainWindow(QMainWindow):
 
     def _on_vision_window_closed(self) -> None:
         self.vision_window = None
+        if self.vision_panel and hasattr(self.vision_panel, "set_detached_state"):
+            self.vision_panel.set_detached_state(False)
         if self.header_bar.vision_btn.isChecked() and self.video_thread:
             try:
-                self.video_thread.change_pixmap_signal.disconnect(self.vision_panel.update_image)
+                self.video_thread.frame_ready.disconnect(self._on_video_frame_ready)
             except Exception:
                 pass
-            self.video_thread.change_pixmap_signal.connect(self.vision_panel.update_image)
+            self.video_thread.frame_ready.connect(self._on_video_frame_ready)
 
     # --- Listening Microservice Controls ---
     def toggle_listen(self, checked: bool) -> None:
@@ -462,6 +533,8 @@ class MainWindow(QMainWindow):
         self._follow_up_window_sec = max(
             0.0, float(config.get("audio", "follow_up_window_sec", 4.5))
         )
+        self.current_listen_state = "LOADING"
+        self.service_states.set_state("listen", ServiceStatus.LOADING, "Starting microphone & wake word...")
         self.listen_thread = ListenThread()
         self.listen_thread.state_signal.connect(self.handle_listen_state)
         self.listen_thread.rms_signal.connect(self.handle_listen_rms)
@@ -469,6 +542,10 @@ class MainWindow(QMainWindow):
         self.listen_thread.error_signal.connect(self._on_listen_error)
         self.listen_thread.warn_signal.connect(self._on_listen_warn)
         self.listen_thread.missed_signal.connect(self._on_listen_missed)
+        if hasattr(self.listen_thread, "status_signal"):
+            self.listen_thread.status_signal.connect(
+                lambda st, det: self.service_states.set_state("listen", st, det)
+            )
         self.listen_thread.start()
         self._sync_echo_mute()
 
@@ -487,6 +564,7 @@ class MainWindow(QMainWindow):
         self._echo_unmute_timer.stop()
         self._pending_follow_up = False
         self.current_listen_state = "STANDBY"
+        self.service_states.set_state("listen", ServiceStatus.OFFLINE, "Microphone paused.")
         self.header_bar.set_echo_gated(False)
         self.header_bar.update_state("STANDBY")
         self.input_bar.update_audio_state("STANDBY")
@@ -535,8 +613,9 @@ class MainWindow(QMainWindow):
             return
 
         if upper_state == "STT_LOADING":
-            self.header_bar.update_state("PROCESSING")
-            self.core_hud.update_ai_state("PROCESSING", "Warming up speech engine...")
+            self.service_states.set_state("listen", ServiceStatus.LOADING, "Warming up speech recognition model...")
+            self.header_bar.update_state("STT_LOADING")
+            self.core_hud.update_ai_state("STT_LOADING", "Warming up speech engine...")
             self.chat_view.show_thinking()
             self.chat_view.add_system_notice(
                 "Warming up speech engine — transcribing shortly...", "◈"
@@ -584,7 +663,7 @@ class MainWindow(QMainWindow):
 
         if self.input_bar.is_auto_send_enabled():
             self._pending_follow_up = self._follow_up_window_sec > 0.0
-            self.handle_user_prompt(text)
+            self.handle_user_prompt(text, source="listen")
         else:
             self.input_bar.set_input_text(text)
 
@@ -699,7 +778,7 @@ class MainWindow(QMainWindow):
         self.handle_user_prompt(prompt)
 
     @pyqtSlot(str)
-    def handle_user_prompt(self, text: str) -> None:
+    def handle_user_prompt(self, text: str, source: str = "text") -> None:
         text = text.strip()
         if not text:
             return
@@ -712,7 +791,18 @@ class MainWindow(QMainWindow):
         self._brain_busy = True
         self._sync_echo_mute()
 
-        self.chat_view.add_user_message(text)
+        display_text = redact_guard_command(text)
+        if (
+            display_text == text
+            and source == "text"
+            and not text.startswith("/")
+            and self.brain_thread
+            and hasattr(self.brain_thread, "has_pending_password_challenge")
+            and self.brain_thread.has_pending_password_challenge()
+        ):
+            display_text = "••••••••"
+
+        self.chat_view.add_user_message(display_text)
         self.chat_view.show_thinking()
         self._sync_workspace_mode()
 
@@ -722,7 +812,59 @@ class MainWindow(QMainWindow):
         self.core_hud.update_ai_state("PROCESSING")
         self.core_hud.set_live_subtitle("Synthesizing response locally...")
 
-        self._active_brain_req_id = self.brain_thread.process(text)
+        try:
+            self._active_brain_req_id = self.brain_thread.process(text, source=source)
+        except TypeError:
+            self._active_brain_req_id = self.brain_thread.process(text)
+
+    @pyqtSlot(int, dict)
+    def _on_password_required(self, _req_id: int, meta: dict) -> None:
+        if not self.brain_thread:
+            return
+        others = bool(meta.get("others_present", False))
+        reason = str(meta.get("reason") or "Verification required")
+        self._prompt_owner_password_dialog(reason=reason, others_present=others)
+
+    def _on_lock_pill_clicked(self) -> None:
+        if not self.brain_thread:
+            return
+        status = self.brain_thread.get_identity_status()
+        state = str(status.get("presence_state") or "")
+        if status.get("is_master_authorized") and state != "master_alone" and state != "guard_disabled":
+            self.brain_thread.lock_master()
+            self.chat_view.add_system_notice("Locked — confidential info is protected.", "◈")
+            self._refresh_live_telemetry()
+            return
+        if state == "master_alone":
+            self.chat_view.add_system_notice("Master verified alone on camera.", "◈")
+            return
+        self._prompt_owner_password_dialog(
+            reason=str(status.get("active_label") or "Enter owner password to unlock."),
+            others_present=bool(status.get("others_present", False)),
+        )
+
+    def _prompt_owner_password_dialog(self, *, reason: str, others_present: bool) -> None:
+        dlg = OwnerPasswordDialog(
+            self,
+            reason=reason,
+            others_present=others_present,
+            room_override_ttl_sec=int(config.get("brain", "master_room_override_ttl_seconds", 120)),
+            unlock_ttl_sec=int(config.get("brain", "master_unlock_ttl_seconds", 300)),
+        )
+        if dlg.exec():
+            pw, keep_unlocked = dlg.get_result()
+            if pw and self.brain_thread:
+                self._brain_busy = True
+                self.chat_view.add_system_notice("Owner password submitted (masked).", "◈")
+                self.chat_view.show_thinking()
+                self._active_brain_req_id = self.brain_thread.unlock_and_replay(
+                    pw,
+                    allow_others=others_present,
+                    keep_unlocked=keep_unlocked,
+                )
+        elif self.brain_thread:
+            self.brain_thread.cancel_password_challenge()
+        self._refresh_live_telemetry()
 
     @pyqtSlot(int, str)
     def _on_brain_token(self, req_id: int, token: str) -> None:
@@ -751,6 +893,7 @@ class MainWindow(QMainWindow):
         self._brain_busy = False
         self.chat_view.finish_ai_stream(response)
         self.core_hud.set_live_subtitle(response)
+        self.diagnostics_view.record_brain_activity(0.85)
         if not self._is_speak_active():
             self.header_bar.update_state(self.current_listen_state)
             self.input_bar.update_audio_state(self.current_listen_state)
@@ -798,7 +941,7 @@ class MainWindow(QMainWindow):
         self.chat_view.add_system_notice(f"Brain: {error_msg}", "!")
         self.core_hud.set_live_subtitle(error_msg)
         if not self._is_speak_active():
-            self.header_bar.update_state(self.current_listen_state)
+            self.header_bar.update_state("ERROR")
             self.input_bar.update_audio_state(self.current_listen_state)
             self.input_bar.set_ai_busy(False)
             self.core_hud.update_ai_state("ERROR", error_msg)
@@ -853,11 +996,20 @@ class MainWindow(QMainWindow):
 
         if self.vision_panel and hasattr(self.vision_panel, "refresh_model_tag"):
             self.vision_panel.refresh_model_tag()
+            self.vision_panel.apply_display_options()
+        if self.vision_window and hasattr(self.vision_window, "apply_display_options"):
+            self.vision_window.apply_display_options()
         if self.video_thread and self.video_thread.isRunning():
             v_cfg = new_config.get("vision", {})
+            self.video_thread.set_display_enhance(v_cfg.get("display_enhance", "none"))
             new_cam = v_cfg.get("camera_index", 0)
+            new_backend = v_cfg.get("camera_backend", "auto")
             new_model = v_cfg.get("yolo_model", "yoloe-26m-seg.pt")
-            if new_cam != self._active_vision_cam or new_model != self._active_vision_model:
+            if (
+                new_cam != self._active_vision_cam
+                or new_backend != getattr(self, "_active_vision_backend", "auto")
+                or new_model != self._active_vision_model
+            ):
                 self.stop_vision()
                 self.start_vision()
             else:
@@ -866,11 +1018,40 @@ class MainWindow(QMainWindow):
 
                     vms.update_vision_config(
                         frame_skip=v_cfg.get("inference_frame_skip"),
+                        adaptive_frame_skip=v_cfg.get("adaptive_frame_skip"),
                         yolo_conf_threshold=v_cfg.get("yolo_conf_threshold"),
                         yolo_imgsz=v_cfg.get("yolo_imgsz"),
                         open_vocab_classes=v_cfg.get("open_vocab_classes", []),
                         face_similarity_threshold=v_cfg.get("face_similarity_threshold"),
+                        camera_backend=new_backend,
+                        mirror_feed=v_cfg.get("mirror_feed"),
+                        fit_mode=v_cfg.get("fit_mode"),
+                        display_enhance=v_cfg.get("display_enhance"),
+                        overlay_style=v_cfg.get("overlay_style"),
+                        face_model=v_cfg.get("face_model"),
+                        secondary_face_model=v_cfg.get("secondary_face_model"),
+                        face_det_model=v_cfg.get("face_det_model"),
+                        face_execution_provider=v_cfg.get("face_execution_provider"),
+                        face_enable_liveness=v_cfg.get("face_enable_liveness"),
                     )
+                    if any(
+                        k in v_cfg
+                        for k in (
+                            "face_model",
+                            "secondary_face_model",
+                            "face_det_model",
+                            "face_execution_provider",
+                        )
+                    ):
+                        fe = getattr(vms, "_face_engine", None)
+                        if fe is not None and (
+                            fe.requested_face_model != str(v_cfg.get("face_model", "auto"))
+                            or str(fe.requested_secondary_model or "none")
+                            != str(v_cfg.get("secondary_face_model", "auto"))
+                            or fe.requested_det_model != str(v_cfg.get("face_det_model", "det_10g.onnx"))
+                            or fe.execution_provider != str(v_cfg.get("face_execution_provider", "auto"))
+                        ):
+                            vms.load_models(force_reload_face=True)
                 except Exception:
                     pass
 

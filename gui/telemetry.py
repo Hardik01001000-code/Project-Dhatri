@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import ctypes
 import os
+import threading
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -169,3 +171,55 @@ def collect_hardware_telemetry() -> SystemTelemetrySnapshot:
         ram_total_gb=ram_total_gb,
         ram_percent=ram_percent,
     )
+
+
+_CACHE_LOCK = threading.Lock()
+_CACHED_SNAPSHOT: SystemTelemetrySnapshot = SystemTelemetrySnapshot(
+    gpu_name="PROBING...",
+    cuda_available=False,
+    vram_used_gb=0.0,
+    vram_total_gb=0.0,
+    vram_percent=0.0,
+    gpu_temp_c=None,
+    gpu_load_percent=0.0,
+    ram_used_gb=0.0,
+    ram_total_gb=0.0,
+    ram_percent=0.0,
+)
+_LAST_SAMPLE_TS: float = 0.0
+_REFRESHING: bool = False
+
+
+def _refresh_cache_worker() -> None:
+    global _CACHED_SNAPSHOT, _LAST_SAMPLE_TS, _REFRESHING
+    try:
+        snap = collect_hardware_telemetry()
+        with _CACHE_LOCK:
+            _CACHED_SNAPSHOT = snap
+            _LAST_SAMPLE_TS = time.monotonic()
+    finally:
+        with _CACHE_LOCK:
+            _REFRESHING = False
+
+
+def get_cached_hardware_telemetry(max_age_sec: float = 2.0) -> SystemTelemetrySnapshot:
+    """Return latest hardware telemetry immediately without blocking the UI thread.
+
+    Spawns a single background daemon thread when cached data is stale so cold
+    NVML / PyTorch initialization (1.3s+) never stalls Qt painting or input.
+    """
+    global _REFRESHING
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        snap = _CACHED_SNAPSHOT
+        stale = (_LAST_SAMPLE_TS == 0.0) or ((now - _LAST_SAMPLE_TS) >= max_age_sec)
+        should_spawn = stale and not _REFRESHING
+        if should_spawn:
+            _REFRESHING = True
+    if should_spawn:
+        threading.Thread(
+            target=_refresh_cache_worker,
+            daemon=True,
+            name="dhatri-hw-telemetry",
+        ).start()
+    return snap

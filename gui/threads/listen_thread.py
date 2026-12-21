@@ -26,6 +26,7 @@ class ListenThread(QThread):
     warn_signal = pyqtSignal(str)
     missed_signal = pyqtSignal()
     diag_signal = pyqtSignal(dict)
+    status_signal = pyqtSignal(str, str)  # (status, detail)
 
     def __init__(
         self,
@@ -169,8 +170,18 @@ class ListenThread(QThread):
         val = msg.get("value")
         if msg_type == "STATE":
             state_str = str(val)
-            if state_str.upper() == "MIC_ERROR":
+            upper = state_str.upper()
+            if upper == "MIC_ERROR":
                 self._fatal_mic_error = True
+                self.status_signal.emit("error", "Microphone unavailable or failed.")
+            elif upper == "STT_LOADING":
+                self.status_signal.emit("loading", "Warming up speech recognition model...")
+            elif upper == "RECOVERING":
+                self.status_signal.emit("loading", "Reconnecting microphone stream...")
+            elif upper in ("WAKEWORD", "RECORDING", "FOLLOW_UP", "PROCESSING"):
+                self.status_signal.emit("online", f"Microphone armed ({upper.lower()}).")
+            elif upper == "STANDBY":
+                self.status_signal.emit("offline", "Microphone paused.")
             self.state_signal.emit(state_str)
         elif msg_type == "TEXT":
             self.text_signal.emit(str(val))
@@ -187,6 +198,7 @@ class ListenThread(QThread):
             self.diag_signal.emit(self.latest_diagnostics)
 
     def run(self) -> None:
+        self.status_signal.emit("loading", "Initializing microphone & wake word...")
         try:
             with ML_IMPORT_LOCK:
                 preimport_base_ml()
@@ -194,6 +206,7 @@ class ListenThread(QThread):
         except ImportError as exc:
             err = f"Error importing listen microservice: {exc}"
             print(f"[Dhatri Listen] {err}")
+            self.status_signal.emit("error", err)
             self.error_signal.emit(err)
             return
 
@@ -244,6 +257,8 @@ class ListenThread(QThread):
                 break
 
         worker_thread.join(timeout=2.5)
+        if not self._fatal_mic_error:
+            self.status_signal.emit("offline", "Microphone listening paused.")
 
     def stop(self) -> None:
         self.shutdown_event.set()

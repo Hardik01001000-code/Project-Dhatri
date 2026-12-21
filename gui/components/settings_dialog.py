@@ -2,13 +2,70 @@ import os
 import glob
 import json
 from PyQt6.QtWidgets import (
-    QDialog, QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
-    QPushButton, QTabWidget, QComboBox, QSlider, QSpinBox, 
-    QCheckBox, QFileDialog, QFrame, QMessageBox, QLineEdit
+    QDialog, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
+    QPushButton, QTabWidget, QComboBox, QSlider, QSpinBox,
+    QCheckBox, QFileDialog, QFrame, QMessageBox, QLineEdit, QScrollArea
 )
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QCursor
 from config_manager import config, DEFAULT_CONFIG
+from gui.styles import (
+    COLOR_BG,
+    COLOR_ERROR,
+    COLOR_OFFLINE,
+    COLOR_ON_PRIMARY,
+    COLOR_PRIMARY,
+    COLOR_PRIMARY_HOVER,
+    COLOR_SURFACE,
+    COLOR_TEXT_MUTED,
+    COLOR_TEXT_PRIMARY,
+    COLOR_TEXT_SECONDARY,
+    FONT_DISPLAY,
+    FONT_MONO,
+)
+
+
+def _is_whisper_model_cached_fast(model_size: str, models_dir: str) -> bool:
+    """Pure-stdlib check for a cached Faster-Whisper snapshot without importing ML stacks."""
+    if not model_size or not os.path.isdir(models_dir):
+        return False
+    direct = os.path.join(models_dir, model_size, "model.bin")
+    if os.path.isfile(direct):
+        return True
+    slug = f"models--Systran--faster-whisper-{model_size}"
+    alt_slug = f"models--mobiuslabsgmbh--faster-whisper-{model_size}"
+    for folder in (slug, alt_slug):
+        snaps = os.path.join(models_dir, folder, "snapshots")
+        if os.path.isdir(snaps):
+            for rev in os.listdir(snaps):
+                if os.path.isfile(os.path.join(snaps, rev, "model.bin")):
+                    return True
+    return False
+
+
+class _OllamaModelsProbe(QThread):
+    """Background probe fetching installed Ollama model tags without stalling Settings open."""
+
+    models_ready = pyqtSignal(list)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+
+    def run(self) -> None:
+        installed: list[str] = []
+        try:
+            from brain.ollama_client import OllamaClient
+
+            url = str(config.get("brain", "ollama_url", "http://127.0.0.1:11434"))
+            cli = OllamaClient(base_url=url)
+            try:
+                installed = list(cli.list_models() or [])
+            finally:
+                cli.close()
+        except Exception:
+            installed = []
+        self.models_ready.emit(installed)
+
 
 class SettingsDialog(QDialog):
     settings_applied = pyqtSignal(dict)
@@ -16,143 +73,82 @@ class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Dhatri — Preferences & Hardware Settings")
-        self.resize(620, 660)
-        self.setMinimumSize(560, 600)
-        
-        self.setStyleSheet("""
-            QDialog {
-                background-color: #07090d;
+        self.resize(680, 680)
+        self.setMinimumSize(580, 520)
+        self._ollama_probe: _OllamaModelsProbe | None = None
+
+        self.setStyleSheet(f"""
+            QDialog {{
+                background-color: {COLOR_BG};
                 border: 1px solid rgba(56, 189, 248, 0.25);
                 border-radius: 2px;
-            }
-            QLabel {
-                color: #f0f6fc;
-                font-family: 'Inter', 'Segoe UI', sans-serif;
-                font-size: 13px;
-            }
-            QTabWidget::pane {
+            }}
+            QTabWidget::pane {{
                 border: 1px solid rgba(255, 255, 255, 0.08);
-                background-color: #0e121a;
+                background-color: {COLOR_SURFACE};
                 border-radius: 2px;
-                padding: 12px;
-            }
-            QTabBar::tab {
+                padding: 4px;
+            }}
+            QTabBar::tab {{
                 background: rgba(14, 18, 26, 0.7);
-                color: #8896ab;
-                padding: 8px 14px;
+                color: {COLOR_TEXT_MUTED};
+                padding: 8px 16px;
                 border-top-left-radius: 2px;
                 border-top-right-radius: 2px;
                 margin-right: 4px;
-                font-family: 'JetBrains Mono', 'Consolas', monospace;
+                font-family: {FONT_MONO};
                 font-weight: 600;
                 font-size: 11px;
                 letter-spacing: 0.8px;
-            }
-            QTabBar::tab:selected {
-                background: #0e121a;
-                color: #38bdf8;
+            }}
+            QTabBar::tab:selected {{
+                background: {COLOR_SURFACE};
+                color: {COLOR_PRIMARY};
                 border: 1px solid rgba(56, 189, 248, 0.45);
-                border-bottom: 2px solid #38bdf8;
-            }
-            QComboBox, QSpinBox {
-                background-color: #07090d;
-                color: #f0f6fc;
-                border: 1px solid rgba(255, 255, 255, 0.14);
-                border-radius: 2px;
-                padding: 6px 10px;
-                font-size: 12px;
-            }
-            QComboBox QAbstractItemView {
-                background-color: #0e121a;
-                color: #f0f6fc;
-                selection-background-color: rgba(56, 189, 248, 0.25);
-                border: 1px solid rgba(56, 189, 248, 0.35);
-            }
-            QLineEdit {
-                background-color: #07090d;
-                color: #f0f6fc;
-                border: 1px solid rgba(255, 255, 255, 0.14);
-                border-radius: 2px;
-                padding: 6px 10px;
-                font-size: 12px;
-            }
-            QLineEdit:disabled {
-                color: #8896ab;
-                background-color: #0a0d14;
-            }
-            QSlider::groove:horizontal {
-                height: 5px;
-                background: #131924;
-                border-radius: 2px;
-            }
-            QSlider::sub-page:horizontal {
-                background: #38bdf8;
-                border-radius: 2px;
-            }
-            QSlider::handle:horizontal {
-                background: #f0f6fc;
-                border: 1px solid #38bdf8;
-                width: 14px;
-                margin-top: -5px;
-                margin-bottom: -5px;
-                border-radius: 2px;
-            }
-            QCheckBox {
-                color: #f0f6fc;
-                font-size: 13px;
-                spacing: 8px;
-            }
-            QCheckBox::indicator {
-                width: 16px;
-                height: 16px;
-                border-radius: 2px;
-                border: 1px solid rgba(255, 255, 255, 0.2);
-                background-color: #07090d;
-            }
-            QCheckBox::indicator:checked {
-                background-color: #38bdf8;
-                border-color: #7dd3fc;
-            }
+                border-bottom: 2px solid {COLOR_PRIMARY};
+            }}
+            QScrollArea {{
+                background: transparent;
+                border: none;
+            }}
+            QWidget#settingsScrollBody {{
+                background: transparent;
+            }}
         """)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(14)
+        layout.setContentsMargins(18, 18, 18, 16)
+        layout.setSpacing(12)
 
         # Header Title
         title_box = QHBoxLayout()
         title_lbl = QLabel("DHATRI // SYSTEM CONFIGURATION")
         title_lbl.setStyleSheet(
-            "font-family: 'Space Grotesk', 'Bahnschrift', 'Segoe UI', sans-serif; "
-            "font-size: 15px; font-weight: 700; letter-spacing: 2px; color: #38bdf8;"
+            f"font-family: {FONT_DISPLAY}; font-size: 15px; font-weight: 700; "
+            f"letter-spacing: 2px; color: {COLOR_PRIMARY};"
         )
         title_box.addWidget(title_lbl)
         title_box.addStretch(1)
         layout.addLayout(title_box)
 
-        # Tabs
+        # Tabs (each wrapped in QScrollArea so zero controls are ever squashed)
         self.tabs = QTabWidget()
         layout.addWidget(self.tabs, stretch=1)
 
-        # 1. Audio Tab
         self.audio_tab = self._create_audio_tab()
-        self.tabs.addTab(self.audio_tab, "AUDIO")
+        self.tabs.addTab(self._wrap_scroll(self.audio_tab), "AUDIO")
 
-        # 2. Voice Tab
         self.voice_tab = self._create_voice_tab()
-        self.tabs.addTab(self.voice_tab, "VOICE")
+        self.tabs.addTab(self._wrap_scroll(self.voice_tab), "VOICE")
 
-        # 3. Vision Tab
         self.vision_tab = self._create_vision_tab()
-        self.tabs.addTab(self.vision_tab, "VISION")
+        self.tabs.addTab(self._wrap_scroll(self.vision_tab), "VISION")
 
-        # 4. Brain Tab
         self.brain_tab = self._create_brain_tab()
-        self.tabs.addTab(self.brain_tab, "BRAIN")
+        self.tabs.addTab(self._wrap_scroll(self.brain_tab), "BRAIN")
 
-        # 5. General Tab
         self.general_tab = self._create_general_tab()
-        self.tabs.addTab(self.general_tab, "GENERAL")
+        self.tabs.addTab(self._wrap_scroll(self.general_tab), "GENERAL")
 
         # Bottom Buttons
         btn_layout = QHBoxLayout()
@@ -160,22 +156,12 @@ class SettingsDialog(QDialog):
 
         reset_btn = QPushButton("RESET DEFAULTS")
         reset_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        reset_btn.setStyleSheet("""
-            QPushButton {
-                background: rgba(255, 255, 255, 0.04);
-                color: #94a3b8;
-                border: 1px solid rgba(255, 255, 255, 0.1);
-                border-radius: 2px;
-                padding: 7px 14px;
-                font-family: 'JetBrains Mono', 'Consolas', monospace;
-                font-size: 11px;
-                font-weight: 600;
-            }
-            QPushButton:hover {
-                color: #f87171;
-                border-color: #f87171;
-            }
-        """)
+        reset_btn.setStyleSheet(
+            f"QPushButton {{ background: rgba(255, 255, 255, 0.04); color: {COLOR_TEXT_SECONDARY}; "
+            f"border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 2px; padding: 7px 14px; "
+            f"font-family: {FONT_MONO}; font-size: 11px; font-weight: 600; }}"
+            f"QPushButton:hover {{ color: {COLOR_ERROR}; border-color: {COLOR_ERROR}; }}"
+        )
         reset_btn.clicked.connect(self._reset_defaults)
         btn_layout.addWidget(reset_btn)
 
@@ -183,47 +169,82 @@ class SettingsDialog(QDialog):
 
         cancel_btn = QPushButton("CANCEL")
         cancel_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        cancel_btn.setStyleSheet("""
-            QPushButton {
-                background: rgba(255, 255, 255, 0.04);
-                color: #94a3b8;
-                border: 1px solid rgba(255, 255, 255, 0.1);
-                border-radius: 2px;
-                padding: 7px 16px;
-                font-family: 'JetBrains Mono', 'Consolas', monospace;
-                font-size: 11px;
-                font-weight: 600;
-            }
-            QPushButton:hover {
-                color: #f0f6fc;
-                border-color: rgba(56, 189, 248, 0.45);
-            }
-        """)
+        cancel_btn.setStyleSheet(
+            f"QPushButton {{ background: rgba(255, 255, 255, 0.04); color: {COLOR_TEXT_SECONDARY}; "
+            f"border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 2px; padding: 7px 16px; "
+            f"font-family: {FONT_MONO}; font-size: 11px; font-weight: 600; }}"
+            f"QPushButton:hover {{ color: {COLOR_TEXT_PRIMARY}; border-color: rgba(56, 189, 248, 0.45); }}"
+        )
         cancel_btn.clicked.connect(self.reject)
         btn_layout.addWidget(cancel_btn)
 
-        save_btn = QPushButton("SAVE & APPLY")
+        save_btn = QPushButton("SAVE && APPLY")
         save_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        save_btn.setStyleSheet("""
-            QPushButton {
-                background: #38bdf8;
-                color: #07090d;
-                font-family: 'JetBrains Mono', 'Consolas', monospace;
-                font-size: 11px;
-                font-weight: 700;
-                letter-spacing: 1px;
-                border-radius: 2px;
-                padding: 7px 20px;
-                border: none;
-            }
-            QPushButton:hover {
-                background: #7dd3fc;
-            }
-        """)
+        save_btn.setStyleSheet(
+            f"QPushButton {{ background: {COLOR_PRIMARY}; color: {COLOR_ON_PRIMARY}; "
+            f"font-family: {FONT_MONO}; font-size: 11px; font-weight: 700; letter-spacing: 1px; "
+            f"border-radius: 2px; padding: 7px 20px; border: none; }}"
+            f"QPushButton:hover {{ background: {COLOR_PRIMARY_HOVER}; }}"
+        )
         save_btn.clicked.connect(self._save_and_apply)
         btn_layout.addWidget(save_btn)
 
         layout.addLayout(btn_layout)
+        self._start_ollama_probe()
+
+    @staticmethod
+    def _wrap_scroll(content: QWidget) -> QScrollArea:
+        content.setObjectName("settingsScrollBody")
+        if content.layout() is not None:
+            content.layout().setContentsMargins(14, 14, 18, 16)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(content)
+        return scroll
+
+    def _start_ollama_probe(self) -> None:
+        probe = _OllamaModelsProbe()
+        self._ollama_probe = probe
+        probe.models_ready.connect(self._on_ollama_models_ready)
+        probe.finished.connect(probe.deleteLater)
+        probe.start()
+
+    def _on_ollama_models_ready(self, installed: list) -> None:
+        if not installed:
+            self.ollama_probe_lbl.setText("Ollama unreachable — showing presets.")
+            self.ollama_probe_lbl.setStyleSheet(f"color: {COLOR_OFFLINE}; font-size: 11px;")
+            return
+        cur_data = self.brain_model_combo.currentData()
+        existing = {
+            self.brain_model_combo.itemData(i)
+            for i in range(self.brain_model_combo.count())
+        }
+        for i in range(self.brain_model_combo.count()):
+            data = self.brain_model_combo.itemData(i)
+            if data and data != "auto" and data in installed:
+                base = str(data)
+                self.brain_model_combo.setItemText(i, f"{base} [Installed]")
+        for m in installed:
+            if m not in existing and "embed" not in m.lower():
+                self.brain_model_combo.addItem(f"{m} [Installed]", m)
+        idx = self.brain_model_combo.findData(cur_data)
+        if idx >= 0:
+            self.brain_model_combo.setCurrentIndex(idx)
+        self.ollama_probe_lbl.setText(f"Detected {len(installed)} installed Ollama model(s).")
+        self.ollama_probe_lbl.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 11px;")
+
+    def done(self, result: int) -> None:
+        probe = self._ollama_probe
+        if probe is not None and probe.isRunning():
+            try:
+                probe.models_ready.disconnect(self._on_ollama_models_ready)
+            except Exception:
+                pass
+            probe.wait(100)
+        self._ollama_probe = None
+        super().done(result)
 
     def _create_audio_tab(self) -> QWidget:
         tab = QWidget()
@@ -376,14 +397,8 @@ class SettingsDialog(QDialog):
                 "models",
             )
         )
-        try:
-            from listen_microservice.transcriber import is_whisper_model_cached
-
-            def _cache_tag(model_name: str) -> str:
-                return " [Cached]" if is_whisper_model_cached(model_name, models_dir) else " [Download Needed]"
-        except Exception:
-            def _cache_tag(_model_name: str) -> str:
-                return ""
+        def _cache_tag(model_name: str) -> str:
+            return " [Cached]" if _is_whisper_model_cached_fast(model_name, models_dir) else " [Download Needed]"
 
         stt_prof_col = QVBoxLayout()
         stt_prof_col.addWidget(QLabel("<b>Speech Recognition Engine:</b>"))
@@ -471,7 +486,7 @@ class SettingsDialog(QDialog):
         vbox.addLayout(vad_fu_row)
 
         self.stt_slang_check = QCheckBox(
-            "Boost Gen-Z / Internet Slang & Tenglish Vocabulary (Hotwords + Prompt)"
+            "Boost Gen-Z / Internet Slang && Tenglish Vocabulary (Hotwords + Prompt)"
         )
         self.stt_slang_check.setChecked(
             bool(config.get("audio", "stt_slang_hotwords_enabled", True))
@@ -521,11 +536,12 @@ class SettingsDialog(QDialog):
 
         voice_row.addWidget(self.voice_combo, stretch=1)
 
-        browse_btn = QPushButton("📁 Browse...")
+        browse_btn = QPushButton("Browse...")
         browse_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         browse_btn.setStyleSheet(
-            "padding: 6px 12px; background: #1a2236; color: #38bdf8; "
-            "border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 6px;"
+            f"QPushButton {{ padding: 6px 12px; background: rgba(56, 189, 248, 0.10); "
+            f"color: {COLOR_PRIMARY}; border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 2px; }}"
+            f"QPushButton:hover {{ background: rgba(56, 189, 248, 0.22); color: {COLOR_TEXT_PRIMARY}; }}"
         )
         browse_btn.clicked.connect(self._browse_voice_file)
         voice_row.addWidget(browse_btn)
@@ -639,6 +655,51 @@ class SettingsDialog(QDialog):
         cam_row.addStretch(1)
         vbox.addLayout(cam_row)
 
+        # Minimal Live Feed & Playback Controls
+        playback_row = QHBoxLayout()
+        self.cam_backend_combo = QComboBox()
+        self.cam_backend_combo.addItem("Backend: Auto (MSMF → DSHOW)", "auto")
+        self.cam_backend_combo.addItem("Backend: MSMF (Fast 30 FPS)", "msmf")
+        self.cam_backend_combo.addItem("Backend: DSHOW (Legacy USB)", "dshow")
+        cb_idx = self.cam_backend_combo.findData(config.get("vision", "camera_backend", "auto"))
+        if cb_idx >= 0:
+            self.cam_backend_combo.setCurrentIndex(cb_idx)
+        playback_row.addWidget(self.cam_backend_combo, stretch=1)
+
+        self.fit_mode_combo = QComboBox()
+        self.fit_mode_combo.addItem("Fit: Contain", "contain")
+        self.fit_mode_combo.addItem("Fit: Cover", "cover")
+        fm_i = self.fit_mode_combo.findData(config.get("vision", "fit_mode", "contain"))
+        if fm_i >= 0:
+            self.fit_mode_combo.setCurrentIndex(fm_i)
+        playback_row.addWidget(self.fit_mode_combo)
+
+        self.overlay_style_combo = QComboBox()
+        self.overlay_style_combo.addItem("Overlay: HUD", "hud")
+        self.overlay_style_combo.addItem("Overlay: Minimal", "minimal")
+        self.overlay_style_combo.addItem("Overlay: Clean", "clean")
+        ov_i = self.overlay_style_combo.findData(config.get("vision", "overlay_style", "hud"))
+        if ov_i >= 0:
+            self.overlay_style_combo.setCurrentIndex(ov_i)
+        playback_row.addWidget(self.overlay_style_combo)
+        vbox.addLayout(playback_row)
+
+        display_flags_row = QHBoxLayout()
+        self.mirror_feed_check = QCheckBox("Mirror Live Preview")
+        self.mirror_feed_check.setChecked(bool(config.get("vision", "mirror_feed", True)))
+        display_flags_row.addWidget(self.mirror_feed_check)
+
+        self.display_enhance_combo = QComboBox()
+        self.display_enhance_combo.addItem("Polish: None", "none")
+        self.display_enhance_combo.addItem("Polish: Crisp", "crisp")
+        self.display_enhance_combo.addItem("Polish: Low-Light Lift", "low_light")
+        de_i = self.display_enhance_combo.findData(config.get("vision", "display_enhance", "none"))
+        if de_i >= 0:
+            self.display_enhance_combo.setCurrentIndex(de_i)
+        display_flags_row.addWidget(self.display_enhance_combo)
+        display_flags_row.addStretch(1)
+        vbox.addLayout(display_flags_row)
+
         # Object Detection Model Tier
         vbox.addWidget(QLabel("<b>Object Detection Model (FP16 CUDA):</b>"))
         self.yolo_model_combo = QComboBox()
@@ -676,17 +737,11 @@ class SettingsDialog(QDialog):
 
         self.prefill_vocab_btn = QPushButton("Prefill Preset")
         self.prefill_vocab_btn.setToolTip("Populate built-in 55 indoor/desk classes for editing")
-        self.prefill_vocab_btn.setStyleSheet(
-            "background: #1e293b; color: #cbd5e1; border-radius: 6px; padding: 6px 10px; font-size: 11px;"
-        )
         self.prefill_vocab_btn.clicked.connect(self._prefill_open_vocab_preset)
         vocab_row.addWidget(self.prefill_vocab_btn)
 
         self.clear_vocab_btn = QPushButton("Reset")
         self.clear_vocab_btn.setToolTip("Revert to built-in 55-class preset")
-        self.clear_vocab_btn.setStyleSheet(
-            "background: #1e293b; color: #cbd5e1; border-radius: 6px; padding: 6px 10px; font-size: 11px;"
-        )
         self.clear_vocab_btn.clicked.connect(self.open_vocab_edit.clear)
         vocab_row.addWidget(self.clear_vocab_btn)
         vbox.addLayout(vocab_row)
@@ -742,8 +797,9 @@ class SettingsDialog(QDialog):
         )
         vbox.addWidget(self.yolo_conf_slider)
 
-        # Face Recognition Similarity Threshold (ArcFace Cosine Similarity)
-        sim_val = config.get("vision", "face_similarity_threshold", 0.40)
+        # Face Recognition Similarity Threshold (ArcFace / LVFace / AdaFace Cosine)
+        raw_sim = config.get("vision", "face_similarity_threshold", None)
+        sim_val = float(raw_sim) if raw_sim is not None else 0.32
         self.tol_lbl = QLabel(
             f"<b>Face Recognition Strictness (Min Similarity):</b> {sim_val:.2f} (Higher = Stricter)"
         )
@@ -759,29 +815,88 @@ class SettingsDialog(QDialog):
         )
         vbox.addWidget(self.tol_slider)
 
+        # Face Recognition Backbone & Cascade Verifier
+        vbox.addWidget(QLabel("<b>Face Recognition Backbone (100% Offline):</b>"))
+        self.face_model_combo = QComboBox()
+        for label, val in (
+            ("Auto — Best Installed (LVFace-B ViT recommended)", "auto"),
+            ("LVFace-B ViT (Glint360K, MIT — SOTA 97.7% IJB-C)", "lvface_b"),
+            ("AdaFace-IR101 (WebFace12M — Best Blurry/Distant)", "adaface_ir_101"),
+            ("ArcFace-R100 (antelopev2 / Glint360K)", "glintr100"),
+            ("ArcFace-R50 (buffalo_l — Fastest CPU Baseline)", "arcface_w600k_r50"),
+        ):
+            self.face_model_combo.addItem(label, val)
+        fm_idx = self.face_model_combo.findData(config.get("vision", "face_model", "auto"))
+        if fm_idx >= 0:
+            self.face_model_combo.setCurrentIndex(fm_idx)
+        vbox.addWidget(self.face_model_combo)
+
+        face_opts_row = QHBoxLayout()
+        self.face_det_combo = QComboBox()
+        self.face_det_combo.addItem("SCRFD-10GF (Fast)", "det_10g.onnx")
+        self.face_det_combo.addItem("SCRFD-34GF (Max Small-Face)", "det_34g.onnx")
+        fd_idx = self.face_det_combo.findData(config.get("vision", "face_det_model", "det_10g.onnx"))
+        if fd_idx >= 0:
+            self.face_det_combo.setCurrentIndex(fd_idx)
+        face_opts_row.addWidget(self.face_det_combo, stretch=1)
+
+        self.face_provider_combo = QComboBox()
+        self.face_provider_combo.addItem("Auto Provider", "auto")
+        self.face_provider_combo.addItem("CPU (6T Tuned)", "cpu")
+        self.face_provider_combo.addItem("OpenVINO (0 VRAM)", "openvino")
+        fp_idx = self.face_provider_combo.findData(
+            config.get("vision", "face_execution_provider", "auto")
+        )
+        if fp_idx >= 0:
+            self.face_provider_combo.setCurrentIndex(fp_idx)
+        face_opts_row.addWidget(self.face_provider_combo, stretch=1)
+        vbox.addLayout(face_opts_row)
+
+        flags_row = QHBoxLayout()
+        self.face_cascade_check = QCheckBox("Dual-Model Cascade Verifier")
+        self.face_cascade_check.setChecked(
+            str(config.get("vision", "secondary_face_model", "auto")).lower() not in ("", "none")
+        )
+        flags_row.addWidget(self.face_cascade_check)
+
+        self.face_liveness_check = QCheckBox("Anti-Spoofing (MiniFASNet)")
+        self.face_liveness_check.setChecked(bool(config.get("vision", "face_enable_liveness", False)))
+        flags_row.addWidget(self.face_liveness_check)
+
+        self.adaptive_skip_check = QCheckBox("Adaptive Idle Skip")
+        self.adaptive_skip_check.setChecked(bool(config.get("vision", "adaptive_frame_skip", True)))
+        flags_row.addWidget(self.adaptive_skip_check)
+        vbox.addLayout(flags_row)
+
         # Face Enrollment Management
         face_mgr_row = QHBoxLayout()
         face_mgr_row.setSpacing(10)
-        self.enroll_faces_btn = QPushButton("👤 Enroll / Manage Known Faces...")
+        self.enroll_faces_btn = QPushButton("Enroll / Manage Known Faces...")
         self.enroll_faces_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.enroll_faces_btn.setStyleSheet(
-            "QPushButton { background: rgba(16, 185, 129, 0.15); color: #6ee7b7; "
-            "border: 1px solid rgba(16, 185, 129, 0.35); border-radius: 6px; "
-            "padding: 7px 14px; font-weight: 600; }"
-            "QPushButton:hover { background: rgba(16, 185, 129, 0.28); color: #ffffff; }"
+            f"QPushButton {{ background: rgba(56, 189, 248, 0.12); color: {COLOR_PRIMARY}; "
+            f"border: 1px solid rgba(56, 189, 248, 0.40); border-radius: 2px; "
+            f"padding: 7px 14px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background: rgba(56, 189, 248, 0.24); color: #ffffff; }}"
         )
         self.enroll_faces_btn.clicked.connect(self._open_face_enrollment)
         face_mgr_row.addWidget(self.enroll_faces_btn)
 
         self.enrolled_count_lbl = QLabel(self._format_known_faces_summary())
-        self.enrolled_count_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        self.enrolled_count_lbl.setStyleSheet(f"color: {COLOR_TEXT_SECONDARY}; font-size: 12px;")
         face_mgr_row.addWidget(self.enrolled_count_lbl)
         face_mgr_row.addStretch(1)
         vbox.addLayout(face_mgr_row)
 
-        battery_tip = QLabel("💡 <b>Tip:</b> <b>YOLOE-26m</b> detects 55+ everyday objects (glasses, mugs, headphones, keys) with <b>0 MB CLIP VRAM</b> via CPU-cached text embeddings; face recognition runs on CPU.")
+        battery_tip = QLabel(
+            "Tip: YOLOE-26m detects 55+ everyday objects (glasses, mugs, headphones, keys) "
+            "with 0 MB CLIP VRAM via CPU-cached text embeddings; face recognition runs on CPU."
+        )
         battery_tip.setWordWrap(True)
-        battery_tip.setStyleSheet("background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.25); border-radius: 6px; padding: 8px; color: #6ee7b7; font-size: 11px;")
+        battery_tip.setStyleSheet(
+            f"background: rgba(56, 189, 248, 0.06); border: 1px solid rgba(56, 189, 248, 0.22); "
+            f"border-radius: 2px; padding: 8px 10px; color: {COLOR_TEXT_SECONDARY}; font-size: 11px;"
+        )
         vbox.addWidget(battery_tip)
 
         vbox.addStretch(1)
@@ -792,36 +907,15 @@ class SettingsDialog(QDialog):
         vbox = QVBoxLayout(tab)
         vbox.setSpacing(12)
 
-        # Model Selection (auto + installed Ollama models)
-        vbox.addWidget(QLabel("<b>Ollama LLM Model:</b>"))
+        # Model Selection (populated asynchronously so dialog opens instantly)
+        vbox.addWidget(QLabel("<b>Ollama Local Clerk Model:</b>"))
         self.brain_model_combo = QComboBox()
         self.brain_model_combo.addItem(
             "Auto (Hardware-Adaptive — fits 4 GB VRAM)", "auto"
         )
         known_choices = ["qwen3.5:2b", "qwen3:1.7b", "qwen2.5:3b", "qwen3:4b", "qwen2.5:1.5b"]
-        installed: list[str] = []
-        try:
-            parent = self.parent()
-            if parent and getattr(parent, "brain_thread", None) and parent.brain_thread.engine:
-                installed = parent.brain_thread.engine.ollama.list_models()
-            else:
-                from brain.ollama_client import OllamaClient
-
-                url = str(config.get("brain", "ollama_url", "http://127.0.0.1:11434"))
-                cli = OllamaClient(base_url=url)
-                try:
-                    installed = cli.list_models()
-                finally:
-                    cli.close()
-            for m in installed:
-                if m not in known_choices and "embed" not in m.lower():
-                    known_choices.append(m)
-        except Exception:
-            installed = []
-
         for m in known_choices:
-            tag = " [Installed]" if m in installed else ""
-            self.brain_model_combo.addItem(f"{m}{tag}", m)
+            self.brain_model_combo.addItem(m, m)
 
         saved_model = str(config.get("brain", "model", "auto") or "auto")
         m_idx = self.brain_model_combo.findData(saved_model)
@@ -830,6 +924,10 @@ class SettingsDialog(QDialog):
             m_idx = self.brain_model_combo.count() - 1
         self.brain_model_combo.setCurrentIndex(m_idx)
         vbox.addWidget(self.brain_model_combo)
+
+        self.ollama_probe_lbl = QLabel("Checking installed Ollama models...")
+        self.ollama_probe_lbl.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 11px;")
+        vbox.addWidget(self.ollama_probe_lbl)
 
         # Resource Profile & Thinking Mode Row
         row = QHBoxLayout()
@@ -889,13 +987,13 @@ class SettingsDialog(QDialog):
 
         # Toggles
         self.brain_memory_check = QCheckBox(
-            "Enable 3-Tier Episodic Memory (ChromaDB + User Profile)"
+            "Enable Local SQLite Memory (FTS5 + sqlite-vec)"
         )
         self.brain_memory_check.setChecked(bool(config.get("brain", "memory_enabled", True)))
         vbox.addWidget(self.brain_memory_check)
 
         self.brain_offline_check = QCheckBox(
-            "Strict Offline Mode (Disable external Wikipedia web lookups)"
+            "Strict Offline Mode (Disable Air-Gapped Cloud Thinker calls)"
         )
         self.brain_offline_check.setChecked(bool(config.get("brain", "offline_mode", False)))
         vbox.addWidget(self.brain_offline_check)
@@ -914,23 +1012,119 @@ class SettingsDialog(QDialog):
         self.brain_vlm_check.setChecked(bool(config.get("brain", "allow_vision_vlm", False)))
         vbox.addWidget(self.brain_vlm_check)
 
+        # Master Identity & Owner Password Guard
+        master_hdr = QLabel("<b>Master Identity &amp; Owner Password Guard:</b>")
+        vbox.addWidget(master_hdr)
+
+        self.master_guard_check = QCheckBox(
+            "Enable Master Privacy Guard (fail-closed unless Hardik is alone or password verified)"
+        )
+        self.master_guard_check.setChecked(bool(config.get("brain", "master_guard_enabled", True)))
+        vbox.addWidget(self.master_guard_check)
+
+        m_row = QHBoxLayout()
+        m_row.setSpacing(8)
+        m_name_col = QVBoxLayout()
+        m_name_col.addWidget(QLabel("Master Name:"))
+        self.master_name_edit = QLineEdit(str(config.get("brain", "master_name", "Hardik") or "Hardik"))
+        m_name_col.addWidget(self.master_name_edit)
+        m_row.addLayout(m_name_col, stretch=1)
+
+        m_face_col = QVBoxLayout()
+        m_face_col.addWidget(QLabel("Enrolled Face Label:"))
+        self.master_face_combo = QComboBox()
+        self.master_face_combo.setEditable(True)
+        known_root = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "vision_microservice", "known_faces")
+        )
+        face_names: list[str] = []
+        if os.path.isdir(known_root):
+            face_names = sorted(
+                d for d in os.listdir(known_root)
+                if os.path.isdir(os.path.join(known_root, d))
+            )
+        saved_face = str(config.get("brain", "master_face_label", "Hardik") or "Hardik")
+        if saved_face not in face_names:
+            face_names.insert(0, saved_face)
+        for fn in face_names:
+            self.master_face_combo.addItem(fn, fn)
+        self.master_face_combo.setCurrentText(saved_face)
+        m_face_col.addWidget(self.master_face_combo)
+        m_row.addLayout(m_face_col, stretch=1)
+        vbox.addLayout(m_row)
+
+        ttl_row = QHBoxLayout()
+        ttl_row.setSpacing(8)
+        u_col = QVBoxLayout()
+        u_col.addWidget(QLabel("Camera-Off Unlock TTL (sec):"))
+        self.master_unlock_ttl_spin = QSpinBox()
+        self.master_unlock_ttl_spin.setRange(30, 3600)
+        self.master_unlock_ttl_spin.setValue(int(config.get("brain", "master_unlock_ttl_seconds", 300)))
+        u_col.addWidget(self.master_unlock_ttl_spin)
+        ttl_row.addLayout(u_col, stretch=1)
+
+        r_col = QVBoxLayout()
+        r_col.addWidget(QLabel("Room Override TTL (sec):"))
+        self.master_room_ttl_spin = QSpinBox()
+        self.master_room_ttl_spin.setRange(30, 900)
+        self.master_room_ttl_spin.setValue(int(config.get("brain", "master_room_override_ttl_seconds", 120)))
+        r_col.addWidget(self.master_room_ttl_spin)
+        ttl_row.addLayout(r_col, stretch=1)
+        vbox.addLayout(ttl_row)
+
+        self.master_multi_person_check = QCheckBox(
+            "Block when multiple people are in frame (YOLO person count > 1)"
+        )
+        self.master_multi_person_check.setChecked(
+            bool(config.get("brain", "master_block_multi_person", True))
+        )
+        vbox.addWidget(self.master_multi_person_check)
+
+        pw_row = QHBoxLayout()
+        pw_row.setSpacing(8)
+        self._clear_master_password_requested = False
+        pw_set = bool(str(config.get("brain", "master_password_hash", "") or "").strip())
+        self.master_pw_edit = QLineEdit()
+        self.master_pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.master_pw_edit.setPlaceholderText(
+            "New password (leave blank to keep current)" if pw_set else "Set owner password (min 4 chars)"
+        )
+        pw_row.addWidget(self.master_pw_edit, stretch=1)
+
+        self.master_pw_confirm_edit = QLineEdit()
+        self.master_pw_confirm_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.master_pw_confirm_edit.setPlaceholderText("Confirm password")
+        pw_row.addWidget(self.master_pw_confirm_edit, stretch=1)
+
+        clear_pw_btn = QPushButton("Clear")
+        clear_pw_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        clear_pw_btn.setToolTip("Remove saved owner password hash on Save")
+        clear_pw_btn.clicked.connect(self._mark_clear_master_password)
+        pw_row.addWidget(clear_pw_btn)
+        vbox.addLayout(pw_row)
+
+        pw_tip = QLabel(
+            "Tip: Only a salted PBKDF2 hash is stored in config.json. Keep Vision "
+            "Anti-Spoofing (MiniFASNet) enabled under Settings → Vision to block photo spoofing."
+        )
+        pw_tip.setWordWrap(True)
+        pw_tip.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        vbox.addWidget(pw_tip)
+
         # Memory & Learnings Reset Controls
         mem_row = QHBoxLayout()
-        clear_mem_btn = QPushButton("🧹 Clear Episodic Memory")
+        clear_mem_btn = QPushButton("Clear Stored Memories")
         clear_mem_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         clear_mem_btn.setStyleSheet(
-            "background: rgba(239, 68, 68, 0.14); color: #fca5a5; "
-            "border: 1px solid rgba(239, 68, 68, 0.35); border-radius: 6px; padding: 6px 12px;"
+            f"QPushButton {{ background: rgba(248, 113, 113, 0.12); color: {COLOR_ERROR}; "
+            f"border: 1px solid rgba(248, 113, 113, 0.35); border-radius: 2px; padding: 6px 12px; }}"
+            f"QPushButton:hover {{ background: rgba(248, 113, 113, 0.24); color: #ffffff; }}"
         )
         clear_mem_btn.clicked.connect(self._clear_brain_episodic_memory)
         mem_row.addWidget(clear_mem_btn)
 
-        clear_learn_btn = QPushButton("↺ Reset Learned Rules")
+        clear_learn_btn = QPushButton("Reset Learned Rules")
         clear_learn_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        clear_learn_btn.setStyleSheet(
-            "background: rgba(255, 255, 255, 0.05); color: #cbd5e1; "
-            "border: 1px solid rgba(255, 255, 255, 0.15); border-radius: 6px; padding: 6px 12px;"
-        )
         clear_learn_btn.clicked.connect(self._clear_brain_learnings)
         mem_row.addWidget(clear_learn_btn)
         mem_row.addStretch(1)
@@ -939,11 +1133,17 @@ class SettingsDialog(QDialog):
         vbox.addStretch(1)
         return tab
 
+    def _mark_clear_master_password(self):
+        self._clear_master_password_requested = True
+        self.master_pw_edit.clear()
+        self.master_pw_confirm_edit.clear()
+        self.master_pw_edit.setPlaceholderText("Password will be cleared on Save")
+
     def _clear_brain_episodic_memory(self):
         reply = QMessageBox.question(
             self,
-            "Clear Episodic Memory",
-            "Delete all long-term ChromaDB conversation memories?",
+            "Clear Local Memory",
+            "Delete all stored SQLite local memories?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
@@ -991,25 +1191,50 @@ class SettingsDialog(QDialog):
         vbox.addWidget(self.tray_check)
 
         shortcut_card = QFrame()
-        shortcut_card.setStyleSheet("background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px; padding: 12px;")
+        shortcut_card.setObjectName("shortcutCard")
+        shortcut_card.setStyleSheet(
+            "QFrame#shortcutCard { background: rgba(255, 255, 255, 0.03); "
+            "border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 2px; }"
+        )
         sc_layout = QVBoxLayout(shortcut_card)
-        sc_layout.addWidget(QLabel("<b>Keyboard Shortcuts Reference:</b>"))
-        
+        sc_layout.setContentsMargins(14, 12, 14, 12)
+        sc_layout.setSpacing(10)
+
+        sc_hdr = QLabel("KEYBOARD SHORTCUTS REFERENCE")
+        sc_hdr.setStyleSheet(
+            f"font-family: {FONT_MONO}; font-size: 10px; font-weight: 700; "
+            f"letter-spacing: 1.4px; color: {COLOR_PRIMARY}; border: none;"
+        )
+        sc_layout.addWidget(sc_hdr)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(8)
         shortcuts = [
             ("Ctrl + Space", "Toggle microphone wake word listening"),
             ("Ctrl + Shift + Space", "Push-to-Talk (skip wake word, listen now)"),
             ("Ctrl + Shift + V", "Toggle live camera Vision HUD"),
             ("Ctrl + M", "Toggle voice output mute"),
-            ("Escape", "Instantly interrupt / stop voice speech"),
-            ("Ctrl + L", "Clear chat history"),
+            ("Escape", "Interrupt speech or return to Core view"),
+            ("Ctrl + L", "Clear conversation history"),
             ("Ctrl + ,", "Open Settings dialog"),
-            ("F1 / Ctrl + I", "Open Hardware Diagnostics")
+            ("F1 / Ctrl + I", "Open Biocomponent Diagnostics"),
         ]
-        for key, desc in shortcuts:
-            lbl = QLabel(f"<code>{key}</code> — <span style='color: #94a3b8;'>{desc}</span>")
-            lbl.setStyleSheet("font-size: 12px;")
-            sc_layout.addWidget(lbl)
-        
+        for row_idx, (key, desc) in enumerate(shortcuts):
+            k_lbl = QLabel(key)
+            k_lbl.setStyleSheet(
+                f"font-family: {FONT_MONO}; font-size: 11px; color: {COLOR_PRIMARY}; "
+                f"background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.25); "
+                f"border-radius: 2px; padding: 3px 8px;"
+            )
+            grid.addWidget(k_lbl, row_idx, 0)
+
+            d_lbl = QLabel(desc)
+            d_lbl.setStyleSheet(f"color: {COLOR_TEXT_SECONDARY}; font-size: 12px; border: none;")
+            grid.addWidget(d_lbl, row_idx, 1)
+        grid.setColumnStretch(1, 1)
+        sc_layout.addLayout(grid)
+
         vbox.addWidget(shortcut_card)
         vbox.addStretch(1)
         return tab
@@ -1174,15 +1399,52 @@ class SettingsDialog(QDialog):
 
         config.update_section("vision", {
             "camera_index": cam_idx,
+            "camera_backend": self.cam_backend_combo.currentData() or "auto",
+            "mirror_feed": self.mirror_feed_check.isChecked(),
+            "fit_mode": self.fit_mode_combo.currentData() or "contain",
+            "display_enhance": self.display_enhance_combo.currentData() or "none",
+            "overlay_style": self.overlay_style_combo.currentData() or "hud",
             "yolo_model": yolo_model,
             "yolo_imgsz": yolo_imgsz,
             "open_vocab_classes": vocab_list,
             "inference_frame_skip": frame_skip,
+            "adaptive_frame_skip": self.adaptive_skip_check.isChecked(),
             "yolo_conf_threshold": yolo_conf,
+            "face_model": self.face_model_combo.currentData() or "auto",
+            "secondary_face_model": "auto" if self.face_cascade_check.isChecked() else "none",
+            "face_det_model": self.face_det_combo.currentData() or "det_10g.onnx",
+            "face_execution_provider": self.face_provider_combo.currentData() or "auto",
+            "face_enable_liveness": self.face_liveness_check.isChecked(),
             "face_similarity_threshold": face_sim,
         })
 
         # Brain
+        master_pw_hash = str(config.get("brain", "master_password_hash", "") or "").strip()
+        new_pw = self.master_pw_edit.text()
+        confirm_pw = self.master_pw_confirm_edit.text()
+        if new_pw or confirm_pw:
+            if new_pw != confirm_pw:
+                QMessageBox.warning(
+                    self,
+                    "Password Mismatch",
+                    "The new owner password and confirmation do not match.",
+                )
+                return
+            try:
+                from brain.master_guard import hash_password
+
+                master_pw_hash = hash_password(new_pw)
+            except ValueError as exc:
+                QMessageBox.warning(self, "Invalid Password", str(exc))
+                return
+        elif getattr(self, "_clear_master_password_requested", False):
+            master_pw_hash = ""
+        self.master_pw_edit.clear()
+        self.master_pw_confirm_edit.clear()
+
+        master_name = self.master_name_edit.text().strip() or "Hardik"
+        master_face = self.master_face_combo.currentText().strip() or master_name
+
         config.update_section("brain", {
             "model": self.brain_model_combo.currentData() or "auto",
             "resource_profile": self.brain_profile_combo.currentData() or "auto",
@@ -1192,6 +1454,13 @@ class SettingsDialog(QDialog):
             "offline_mode": self.brain_offline_check.isChecked(),
             "lazy_load_tts_when_muted": self.brain_lazy_tts_check.isChecked(),
             "allow_vision_vlm": self.brain_vlm_check.isChecked(),
+            "master_guard_enabled": self.master_guard_check.isChecked(),
+            "master_name": master_name,
+            "master_face_label": master_face,
+            "master_password_hash": master_pw_hash,
+            "master_unlock_ttl_seconds": int(self.master_unlock_ttl_spin.value()),
+            "master_room_override_ttl_seconds": int(self.master_room_ttl_spin.value()),
+            "master_block_multi_person": self.master_multi_person_check.isChecked(),
         })
 
         # General
