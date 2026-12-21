@@ -13,6 +13,7 @@ from brain.db import BrainDatabase
 from brain.google_sync import GoogleSyncClient
 from brain.ingestion import InboxIngestionService
 from brain.local_clerk import LocalClerk
+from brain.master_guard import MasterGuard
 from brain.memory import MemoryManager
 from brain.ollama_client import OllamaClient
 from brain.router import BrainResponse, SplitBrainRouter
@@ -68,6 +69,7 @@ class DhatriEngine:
         google_sync: GoogleSyncClient | None = None,
         ingestion: InboxIngestionService | None = None,
         scheduler: BrainScheduler | None = None,
+        master_guard: MasterGuard | None = None,
         start_background: bool = True,
         speak_callback: Callable[[str], None] | None = None,
     ) -> None:
@@ -86,29 +88,56 @@ class DhatriEngine:
         self.cloud_thinker = cloud_thinker or CloudThinker(cfg)
         self.google_sync = google_sync or GoogleSyncClient(cfg)
 
+        self.master_guard = master_guard or MasterGuard(cfg)
         self.memory = memory or MemoryManager(db=self.db)
         self.ollama = OllamaClient(
             model=cfg.local_model,
             base_url=cfg.ollama_base_url,
             clerk=self.local_clerk,
         )
+        self.scheduler = scheduler or BrainScheduler(
+            cfg,
+            self.db,
+            speak_callback=speak_callback,
+            can_announce_callback=self.master_guard.can_announce_reminders,
+        )
+        if hasattr(self.scheduler, "set_can_announce_callback"):
+            self.scheduler.set_can_announce_callback(
+                self.master_guard.can_announce_reminders
+            )
         self.router = SplitBrainRouter(
             config=cfg,
             db=self.db,
             local_clerk=self.local_clerk,
             cloud_thinker=self.cloud_thinker,
             google_sync=self.google_sync,
+            master_guard=self.master_guard,
+            on_master_authorized=self._on_master_authorized,
         )
         self.ingestion = ingestion or InboxIngestionService(cfg, self.db, self.local_clerk)
-        self.scheduler = scheduler or BrainScheduler(
-            cfg, self.db, speak_callback=speak_callback
-        )
         self.offline_mode = _read_offline_mode_flag()
         self._background_started = False
         self._startup_thread: threading.Thread | None = None
+        self._seed_master_fact()
 
         if start_background:
             self.start_background_services()
+
+    def _seed_master_fact(self) -> None:
+        master_name = (self.config.master_name or "").strip()
+        if master_name:
+            try:
+                self.db.upsert_fact("master_name", master_name, category="identity")
+            except Exception:
+                pass
+
+    def _on_master_authorized(self) -> None:
+        if self.scheduler.get_deferred_count() > 0:
+            threading.Thread(
+                target=self.scheduler.flush_if_authorized,
+                daemon=True,
+                name="dhatri-reminder-flush",
+            ).start()
 
     def _warmup_and_start_ingestion(self) -> None:
         try:
@@ -139,6 +168,71 @@ class DhatriEngine:
     def reload_config(self) -> None:
         self.offline_mode = _read_offline_mode_flag()
         self.local_clerk.reset_availability()
+        fresh = load_config(db_path=self.config.db_path, inbox_dir=self.config.inbox_dir)
+        self.config = BrainConfig(
+            **{
+                **self.config.__dict__,
+                "master_guard_enabled": fresh.master_guard_enabled,
+                "master_name": fresh.master_name,
+                "master_face_label": fresh.master_face_label,
+                "master_password_hash": fresh.master_password_hash,
+                "master_unlock_ttl_seconds": fresh.master_unlock_ttl_seconds,
+                "master_room_override_ttl_seconds": fresh.master_room_override_ttl_seconds,
+                "master_block_multi_person": fresh.master_block_multi_person,
+                "master_min_face_similarity": fresh.master_min_face_similarity,
+            }
+        )
+        self.router.config = self.config
+        self.master_guard.reload_config(self.config)
+        self._seed_master_fact()
+
+    def _record_response_history(
+        self,
+        original_text: str,
+        response: BrainResponse,
+    ) -> None:
+        if response.metadata.get("ephemeral_no_history"):
+            return
+        if response.source != "local" or not response.spoken_text:
+            return
+        scope = str(response.metadata.get("history_scope") or "master")
+        prompt_to_store = str(response.metadata.get("replayed_prompt") or original_text)
+        self.memory.append_turn(prompt_to_store, response.spoken_text, scope=scope)
+
+    def unlock_and_replay(
+        self,
+        raw_password: str,
+        *,
+        allow_others: bool | None = None,
+        keep_unlocked: bool = False,
+    ) -> BrainResponse:
+        """Verify owner password, unlock requested scope, and replay any pending request."""
+        response = self.router.unlock_and_replay(
+            raw_password,
+            allow_others=allow_others,
+            keep_unlocked=keep_unlocked,
+            master_history=self.memory.get_conversation_window(scope="master"),
+        )
+        self._record_response_history("", response)
+        return response
+
+    def lock_master(self) -> None:
+        self.master_guard.lock()
+        self.router.clear_pending_confirmation()
+        self.router.clear_pending_password_challenge()
+        self.router._last_authorized = False
+
+    def has_pending_password_challenge(self) -> bool:
+        return self.router.has_pending_password_challenge()
+
+    def clear_pending_password_challenge(self) -> None:
+        self.router.clear_pending_password_challenge()
+
+    def get_identity_status(self) -> dict[str, Any]:
+        return self.master_guard.get_status_dict(
+            queued_reminders=self.scheduler.get_deferred_count(),
+            pending_challenge=self.router.has_pending_password_challenge(),
+        )
 
     def process_input(
         self,
@@ -154,13 +248,17 @@ class DhatriEngine:
         if resolved_b64 is None and image_bytes is not None:
             resolved_b64 = base64.b64encode(image_bytes).decode("ascii")
 
+        verdict = self.master_guard.evaluate()
         resolved_visual: str | None = None
         effective_source = source
         if isinstance(visual_context, dict):
             resolved_visual = _format_broadcast_data(visual_context)
         elif isinstance(visual_context, str) and visual_context.strip():
             resolved_visual = visual_context.strip()
-        elif source == "vision" or (is_visual_query(text) and not text.lstrip().lower().startswith("/ask")):
+        elif verdict.is_master_authorized and (
+            source == "vision"
+            or (is_visual_query(text) and not text.lstrip().lower().startswith("/ask"))
+        ):
             resolved_visual, vis_state = get_visual_context_for_query(True)
             if vis_state in ("offline", "stale") and resolved_b64 is None:
                 return BrainResponse(
@@ -181,11 +279,11 @@ class DhatriEngine:
             source=effective_source,
             image_b64=resolved_b64,
             visual_context=resolved_visual,
-            history=self.memory.get_conversation_window(),
+            history=self.memory.get_conversation_window(scope="master"),
+            guest_history=self.memory.get_conversation_window(scope="guest"),
             offline_mode=self.offline_mode,
         )
-        if response.source == "local" and response.spoken_text:
-            self.memory.append_turn(text, response.spoken_text)
+        self._record_response_history(text, response)
         return response
 
     def process_prompt(self, text: str) -> str:
@@ -196,11 +294,13 @@ class DhatriEngine:
         self,
         text: str,
         cancel_event: threading.Event | None = None,
+        *,
+        source: str = "text",
     ) -> Iterator[str]:
         """Yield clean speakable sentences/chunks for BrainThread -> SpeakThread pipelining."""
         if cancel_event and cancel_event.is_set():
             return
-        response = self.process_input(text, source="text")
+        response = self.process_input(text, source=source)
         if cancel_event and cancel_event.is_set():
             return
         spoken = (response.spoken_text or "").strip()
@@ -214,8 +314,9 @@ class DhatriEngine:
                 yield piece + " "
 
     def clear_conversation(self) -> None:
-        self.memory.clear_conversation()
+        self.memory.clear_conversation(scope="all")
         self.router.clear_pending_confirmation()
+        self.router.clear_pending_password_challenge()
 
     def get_diagnostics(self) -> dict[str, Any]:
         mem_stats = self.memory.get_stats()
@@ -250,6 +351,8 @@ class DhatriEngine:
             "pending_reminders": int(mem_stats.get("pending_reminders_count", 0)),
             "vec_enabled": bool(mem_stats.get("vec_enabled", False)),
             "offline_mode": self.offline_mode,
+            "queued_reminders_count": self.scheduler.get_deferred_count(),
+            "master_guard": self.get_identity_status(),
         }
 
     def shutdown(self) -> None:

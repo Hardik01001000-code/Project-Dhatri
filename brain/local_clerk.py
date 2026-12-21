@@ -679,6 +679,8 @@ class LocalClerk:
         visual_context: str | None = None,
         image_b64: str | None = None,
         history: list[dict[str, str]] | None = None,
+        master_name: str | None = None,
+        others_present: bool = False,
         now: datetime | None = None,
     ) -> str:
         """Synthesize a concise, speakable local answer grounded strictly in local state."""
@@ -686,8 +688,21 @@ class LocalClerk:
         mem_block = _format_memories_block(memories)
         rem_block = _format_reminders_block(reminders)
 
+        owner_line = ""
+        if master_name:
+            if others_present:
+                owner_line = (
+                    f"Owner / Master: {master_name}. You are answering a request verified "
+                    "by the owner's password while others may be present; answer only what was asked.\n"
+                )
+            else:
+                owner_line = (
+                    f"Owner / Master: {master_name}. You are speaking privately with {master_name}.\n"
+                )
+
         sys_prompt = (
             "You are Dhatri, a helpful, concise local AI assistant.\n"
+            f"{owner_line}"
             f"{time_ctx}\n"
             "Answer using ONLY the verified local context below. If the context does not contain "
             "an answer, say so honestly without inventing dates or facts.\n"
@@ -712,6 +727,38 @@ class LocalClerk:
             user_msg["images"] = [image_b64]
         messages.append(user_msg)
 
+        return self._chat(messages, temperature=0.2)
+
+    def answer_guest(
+        self,
+        prompt: str,
+        *,
+        master_name: str = "Hardik",
+        guest_names: list[str] | None = None,
+        history: list[dict[str, str]] | None = None,
+        now: datetime | None = None,
+    ) -> str:
+        """Answer general non-personal questions in Strict Guest Mode with zero private context."""
+        time_ctx = build_local_time_context(now)
+        guest_line = (
+            f"Recognized guest(s) present: {', '.join(guest_names)}.\n"
+            if guest_names
+            else ""
+        )
+        sys_prompt = (
+            "You are Dhatri, operating in Strict Guest Mode.\n"
+            f"Your owner / master is {master_name}.\n"
+            f"{guest_line}"
+            f"{time_ctx}\n"
+            "Answer only general, non-personal, or conversational questions. "
+            f"Never disclose emails, schedules, reminders, notes, files, or private facts about {master_name}. "
+            "If asked for personal or confidential info, politely say it requires the owner password.\n"
+            "Respond in clean, concise, natural speakable English plain text without JSON, markdown, or URLs."
+        )
+        messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+        if history:
+            messages.extend(history[-6:])
+        messages.append({"role": "user", "content": (prompt or "").strip()})
         return self._chat(messages, temperature=0.2)
 
     def describe_image(self, image_b64: str, prompt: str | None = None) -> str:

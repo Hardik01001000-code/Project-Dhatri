@@ -103,11 +103,11 @@ def fetch_visual_context_http(base_url: str = "http://127.0.0.1:8000") -> str | 
     return ctx if state == "active_with_context" else None
 
 
-def get_visual_status(
+def get_latest_visual_snapshot(
     allow_http_fallback: bool = True,
     base_url: str = "http://127.0.0.1:8000",
-) -> tuple[str | None, str]:
-    """Return `(formatted_context, state)` distinguishing active-empty vs camera-OFF."""
+) -> tuple[dict[str, Any] | None, str]:
+    """Return `(raw_broadcast_dict, state)` where state is offline | stale | active."""
     vms = sys.modules.get("vision_microservice.main_vision_service")
     data: dict[str, Any] | None = None
     if vms is not None:
@@ -132,6 +132,19 @@ def get_visual_status(
     data_timestamp = float(data.get("timestamp", 0) or 0)
     if time.time() - data_timestamp > 10.0:
         return None, "stale"
+    return data, "active"
+
+
+def get_visual_status(
+    allow_http_fallback: bool = True,
+    base_url: str = "http://127.0.0.1:8000",
+) -> tuple[str | None, str]:
+    """Return `(formatted_context, state)` distinguishing active-empty vs camera-OFF."""
+    data, state = get_latest_visual_snapshot(
+        allow_http_fallback=allow_http_fallback, base_url=base_url
+    )
+    if state != "active" or data is None:
+        return None, state
     formatted = _format_broadcast_data(data)
     if formatted:
         return formatted, "active_with_context"

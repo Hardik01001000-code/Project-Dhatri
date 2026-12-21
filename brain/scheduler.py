@@ -64,11 +64,15 @@ class BrainScheduler:
         *,
         speak_callback: Callable[[str], None] | None = None,
         toast_sender: Callable[[str, str], bool] | None = None,
+        can_announce_callback: Callable[[], bool] | None = None,
     ) -> None:
         self.config = config
         self.db = db
         self._speak_callback = speak_callback
         self._toast_sender = toast_sender or _send_windows_toast
+        self._can_announce_callback = can_announce_callback
+        self._deferred_lock = threading.Lock()
+        self._deferred_ids: set[int] = set()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_janitor_monotonic = 0.0
@@ -76,11 +80,44 @@ class BrainScheduler:
     def set_speak_callback(self, callback: Callable[[str], None] | None) -> None:
         self._speak_callback = callback
 
+    def set_can_announce_callback(self, callback: Callable[[], bool] | None) -> None:
+        self._can_announce_callback = callback
+
+    def get_deferred_count(self) -> int:
+        """Return count of due reminders currently held silently until Master is verified."""
+        with self._deferred_lock:
+            return len(self._deferred_ids)
+
+    def _is_announcement_allowed(self) -> bool:
+        if self._can_announce_callback is None:
+            return True
+        try:
+            return bool(self._can_announce_callback())
+        except Exception:
+            return False
+
+    def flush_if_authorized(self, now: datetime | None = None) -> list[dict[str, Any]]:
+        """Immediately announce silently queued reminders once Master is authorized."""
+        if not self._is_announcement_allowed():
+            return []
+        return self.poll_once(now=now)
+
     def poll_once(self, now: datetime | None = None) -> list[dict[str, Any]]:
-        """Check for due pending reminders, notify, speak, and mark done/advance."""
+        """Check for due pending reminders, hold silently if locked, else notify & advance."""
         due_list = self.db.get_due_reminders(now=now)
+        if not due_list:
+            with self._deferred_lock:
+                self._deferred_ids.clear()
+            return []
+
+        if not self._is_announcement_allowed():
+            with self._deferred_lock:
+                self._deferred_ids = {int(rem["id"]) for rem in due_list}
+            return []
+
         fired: list[dict[str, Any]] = []
         for rem in due_list:
+            rem_id = int(rem["id"])
             title = str(rem.get("title") or "Reminder").strip()
             notes = str(rem.get("notes") or "").strip()
             announcement = f"Reminder: {title}." + (f" {notes}" if notes else "")
@@ -101,9 +138,11 @@ class BrainScheduler:
                 else None
             )
             if advanced is not None:
-                self.db.advance_recurring_reminder(int(rem["id"]), advanced[0], advanced[1])
+                self.db.advance_recurring_reminder(rem_id, advanced[0], advanced[1])
             else:
-                self.db.mark_reminder_done(int(rem["id"]))
+                self.db.mark_reminder_done(rem_id)
+            with self._deferred_lock:
+                self._deferred_ids.discard(rem_id)
             fired.append(rem)
         return fired
 

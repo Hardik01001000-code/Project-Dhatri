@@ -19,8 +19,16 @@ class MemoryManager:
     ) -> None:
         self._max_turns = max(1, int(max_turns))
         self._conversation_history: list[dict[str, str]] = []
+        self._guest_conversation_history: list[dict[str, str]] = []
         self._db = db
         self._owns_db = False
+
+    def _window_for(self, scope: str) -> list[dict[str, str]]:
+        return (
+            self._guest_conversation_history
+            if scope == "guest"
+            else self._conversation_history
+        )
 
     def _ensure_db(self) -> BrainDatabase:
         if self._db is None:
@@ -29,22 +37,30 @@ class MemoryManager:
             self._owns_db = True
         return self._db
 
-    def append_turn(self, user_text: str, assistant_text: str) -> None:
+    def append_turn(
+        self,
+        user_text: str,
+        assistant_text: str,
+        *,
+        scope: str = "master",
+    ) -> None:
+        window = self._window_for(scope)
         if user_text:
-            self._conversation_history.append({"role": "user", "content": user_text})
+            window.append({"role": "user", "content": user_text})
         if assistant_text:
-            self._conversation_history.append(
-                {"role": "assistant", "content": assistant_text}
-            )
+            window.append({"role": "assistant", "content": assistant_text})
         max_msgs = self._max_turns * 2
-        if len(self._conversation_history) > max_msgs:
-            self._conversation_history = self._conversation_history[-max_msgs:]
+        if len(window) > max_msgs:
+            del window[:-max_msgs]
 
-    def get_conversation_window(self) -> list[dict[str, str]]:
-        return list(self._conversation_history)
+    def get_conversation_window(self, *, scope: str = "master") -> list[dict[str, str]]:
+        return list(self._window_for(scope))
 
-    def clear_conversation(self) -> None:
-        self._conversation_history.clear()
+    def clear_conversation(self, *, scope: str = "all") -> None:
+        if scope in ("all", "master"):
+            self._conversation_history.clear()
+        if scope in ("all", "guest"):
+            self._guest_conversation_history.clear()
 
     def clear_episodic_memory(self) -> int:
         return self._ensure_db().clear_memories()

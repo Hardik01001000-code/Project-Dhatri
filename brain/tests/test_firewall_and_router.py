@@ -26,6 +26,7 @@ def _make_config(tmp_path: Path) -> BrainConfig:
         token_path=tmp_path / "missing_token.json",
         gemini_api_key="test-key",
         enable_toast_notifications=False,
+        master_guard_enabled=False,
     )
 
 
@@ -215,6 +216,7 @@ def test_visual_query_when_vision_offline_returns_offline_without_leaking_facts(
         credentials_path=tmp_path / "missing_creds.json",
         token_path=tmp_path / "missing_token.json",
         auto_start_ollama=False,
+        master_guard_enabled=False,
     )
     with patch("brain.core.LocalClerk.ensure_running", return_value=True), patch(
         "brain.core.get_visual_context_for_query",

@@ -4,17 +4,40 @@ from __future__ import annotations
 
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Callable
 
 from brain.cloud_thinker import CloudThinker
 from brain.config import BrainConfig
 from brain.db import BrainDatabase, parse_datetime_aware
 from brain.google_sync import GoogleSyncClient
 from brain.local_clerk import ClerkExtraction, ExtractedAction, LocalClerk, strip_think_tags
+from brain.master_guard import MasterGuard, PresenceVerdict
 
+_GUARD_CMD_RE = re.compile(
+    r"^\s*/(unlock|password|lock|whoami)(?:\s+(.*))?$",
+    re.IGNORECASE | re.DOTALL,
+)
 _PREFIX_RE = re.compile(r"^\s*/(remind|save|local|ask)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_WHO_VISIBLE_RE = re.compile(
+    r"\b(?:who\s+is\s+(?:here|there|in\s+front|visible)|who\s+do\s+you\s+see)\b",
+    re.IGNORECASE,
+)
+_GUEST_CONFIDENTIAL_RE = re.compile(
+    r"\b(?:e-?mails?|gmail|outlook|mail|inbox|passwords?|passcode|pin|otp|"
+    r"bank(?:ing)?|cards?|upi|salary|ssn|aadhaar|pan|address(?:es)?|phone|number|"
+    r"contacts?|private|secrets?|confidential|diary|journal|files?|documents?|"
+    r"pdfs?|receipts?|invoices?|schedules?|calendars?|meetings?|appointments?|"
+    r"reminders?|to-?do|notes?|tasks?|master|owner)\b",
+    re.IGNORECASE,
+)
+_CHALLENGE_CANCEL_RE = re.compile(
+    r"^\s*(?:cancel|never\s*mind|stop|no|abort|skip)[.!,\s]*$",
+    re.IGNORECASE,
+)
+PASSWORD_CHALLENGE_TTL_SEC = 120.0
 _CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((?:https?://|www\.)[^)]+\)")
 _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
@@ -102,6 +125,18 @@ def parse_manual_prefix(raw_text: str) -> tuple[str | None, str]:
     return match.group(1).lower(), (match.group(2) or "").strip()
 
 
+def redact_guard_command(raw_text: str) -> str:
+    """Mask plaintext passwords in `/unlock <pw>` or `/password <pw>` for UI/logs."""
+    match = _GUARD_CMD_RE.match(raw_text or "")
+    if not match:
+        return raw_text
+    cmd = match.group(1).lower()
+    body = (match.group(2) or "").strip()
+    if cmd in ("unlock", "password") and body:
+        return f"/{cmd} ••••••"
+    return raw_text
+
+
 @dataclass(frozen=True)
 class FirewallVerdict:
     """Result of deterministic Fail-Closed Privacy Firewall check."""
@@ -116,6 +151,20 @@ class PendingConfirmation:
 
     prompt: str
     reasons: list[str]
+    created_monotonic: float
+
+
+@dataclass
+class PendingPasswordChallenge:
+    """Short-lived locked request awaiting owner password verification for replay."""
+
+    challenge_id: str
+    prompt: str
+    source: str
+    image_b64: str | None
+    visual_context: str | None
+    offline_mode: bool
+    others_present: bool
     created_monotonic: float
 
 
@@ -233,7 +282,7 @@ def _format_conflict_warning(conflicts: list[dict[str, Any]]) -> str:
 
 
 class SplitBrainRouter:
-    """Coordinates 0 ms prefixes, PrivacyFirewall, LocalClerk, CloudThinker, DB, and GoogleSync."""
+    """Coordinates 0 ms prefixes, MasterGuard, PrivacyFirewall, LocalClerk, CloudThinker & Sync."""
 
     def __init__(
         self,
@@ -242,6 +291,9 @@ class SplitBrainRouter:
         local_clerk: LocalClerk,
         cloud_thinker: CloudThinker,
         google_sync: GoogleSyncClient,
+        *,
+        master_guard: MasterGuard | None = None,
+        on_master_authorized: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
         self.db = db
@@ -249,10 +301,266 @@ class SplitBrainRouter:
         self.cloud_thinker = cloud_thinker
         self.google_sync = google_sync
         self.firewall = PrivacyFirewall(db)
+        self.master_guard = master_guard or MasterGuard(config)
+        self._on_master_authorized = on_master_authorized
         self._pending: PendingConfirmation | None = None
+        self._password_challenge: PendingPasswordChallenge | None = None
+        self._last_authorized = False
 
     def clear_pending_confirmation(self) -> None:
         self._pending = None
+
+    def clear_pending_password_challenge(self) -> None:
+        self._password_challenge = None
+
+    def has_pending_password_challenge(self) -> bool:
+        return self._get_active_challenge() is not None
+
+    def _get_active_challenge(self) -> PendingPasswordChallenge | None:
+        chal = self._password_challenge
+        if chal is None:
+            return None
+        if (time.monotonic() - chal.created_monotonic) > PASSWORD_CHALLENGE_TTL_SEC:
+            self._password_challenge = None
+            return None
+        return chal
+
+    def _notify_if_timed_authorized(self, verdict: PresenceVerdict) -> None:
+        is_timed_auth = (
+            verdict.is_master_authorized
+            and verdict.state != "master_room_override_once"
+        )
+        was_auth = self._last_authorized
+        self._last_authorized = is_timed_auth
+        if is_timed_auth and not was_auth and self._on_master_authorized is not None:
+            try:
+                self._on_master_authorized()
+            except Exception:
+                pass
+
+    def _matches_confidential_for_guest(
+        self,
+        prompt: str,
+        *,
+        source: str,
+        has_image: bool,
+        has_visual_context: bool,
+    ) -> bool:
+        if source == "inbox" or has_image:
+            return True
+        if _GUEST_CONFIDENTIAL_RE.search(prompt or ""):
+            return True
+        master_name = (self.config.master_name or "").strip()
+        if len(master_name) >= 3 and re.search(
+            rf"\b{re.escape(master_name)}\b", prompt or "", re.IGNORECASE
+        ):
+            return True
+        verdict = self.firewall.inspect(
+            prompt,
+            source=source,
+            has_image=has_image,
+            has_visual_context=has_visual_context,
+        )
+        return verdict.blocked
+
+    def _issue_password_challenge(
+        self,
+        *,
+        prompt: str,
+        source: str,
+        image_b64: str | None,
+        visual_context: str | None,
+        offline_mode: bool,
+        verdict: PresenceVerdict,
+    ) -> BrainResponse:
+        if not self.master_guard.has_password_configured():
+            reason_txt = (
+                "someone else appears to be in the room"
+                if verdict.others_present
+                else "I cannot verify your face right now"
+            )
+            msg = (
+                f"Confidential info is locked because {reason_txt}, and no owner password "
+                f"is set yet. Turn on Vision with {self.config.master_name} alone, or set a "
+                "password in Settings under Brain Master Identity."
+            )
+            return BrainResponse(
+                spoken_text=format_for_speak(msg),
+                route="PASSWORD_NOT_CONFIGURED",
+                source="firewall",
+                model="master_guard",
+                blocked_reasons=["owner_verification_required"],
+                metadata={
+                    "ephemeral_no_history": True,
+                    "presence_state": verdict.state,
+                    "others_present": verdict.others_present,
+                    "history_scope": "guest",
+                },
+            )
+
+        chal = PendingPasswordChallenge(
+            challenge_id=uuid.uuid4().hex[:12],
+            prompt=prompt,
+            source=source,
+            image_b64=image_b64,
+            visual_context=visual_context,
+            offline_mode=offline_mode,
+            others_present=verdict.others_present,
+            created_monotonic=time.monotonic(),
+        )
+        self._password_challenge = chal
+
+        if source == "listen":
+            msg = (
+                "Someone else appears to be in the room. Please enter your owner password privately on screen to unlock this request."
+                if verdict.others_present
+                else "I cannot verify it is you right now. Please enter your owner password privately on screen to unlock this request."
+            )
+        elif verdict.others_present:
+            msg = (
+                "Confidential info is locked because someone else appears to be in the room. "
+                "Enter your owner password to reveal this."
+            )
+        else:
+            msg = (
+                "Confidential info is locked because I cannot verify your face right now. "
+                "Enter your owner password to unlock this."
+            )
+        return BrainResponse(
+            spoken_text=format_for_speak(msg),
+            route="PASSWORD_REQUIRED",
+            source="firewall",
+            model="master_guard",
+            confirmation_required=True,
+            blocked_reasons=["owner_verification_required"],
+            metadata={
+                "password_challenge": True,
+                "challenge_id": chal.challenge_id,
+                "others_present": verdict.others_present,
+                "presence_state": verdict.state,
+                "reason": verdict.active_label,
+                "ephemeral_no_history": True,
+                "history_scope": "guest",
+            },
+        )
+
+    def unlock_and_replay(
+        self,
+        raw_password: str,
+        *,
+        allow_others: bool | None = None,
+        keep_unlocked: bool = False,
+        master_history: list[dict[str, str]] | None = None,
+        now: datetime | None = None,
+    ) -> BrainResponse:
+        """Verify owner password, grant scoped unlock, and replay any pending challenge."""
+        verdict = self.master_guard.evaluate()
+        chal = self._get_active_challenge()
+        eff_allow_others = verdict.others_present if allow_others is None else bool(allow_others)
+        use_one_shot = bool(chal is not None and eff_allow_others and not keep_unlocked)
+
+        ok, status = self.master_guard.unlock_with_password(
+            raw_password,
+            allow_others=eff_allow_others,
+            one_shot=use_one_shot,
+        )
+        if not ok:
+            if status == "not_configured":
+                msg = (
+                    "No owner password is configured yet. Set one in Settings under "
+                    "Brain Master Identity."
+                )
+                route = "PASSWORD_NOT_CONFIGURED"
+            elif status == "locked_out":
+                self._password_challenge = None
+                rem = self.master_guard.lockout_remaining_sec()
+                msg = f"Too many failed password attempts. Please wait {rem} seconds before trying again."
+                route = "PASSWORD_LOCKED_OUT"
+            else:
+                msg = "Incorrect owner password. Confidential info remains locked."
+                route = "PASSWORD_INVALID"
+            return BrainResponse(
+                spoken_text=format_for_speak(msg),
+                route=route,
+                source="firewall",
+                model="master_guard",
+                metadata={
+                    "ephemeral_no_history": True,
+                    "unlock_status": status,
+                    "presence_state": verdict.state,
+                    "history_scope": "guest",
+                },
+            )
+
+        if chal is None:
+            new_verdict = self.master_guard.evaluate()
+            self._notify_if_timed_authorized(new_verdict)
+            if new_verdict.room_override_active:
+                ttl = int(self.config.master_room_override_ttl_seconds)
+                msg = (
+                    f"Unlocked for {self.config.master_name} with room override for "
+                    f"{ttl // 60} minutes." if ttl >= 120 else
+                    f"Unlocked for {self.config.master_name} with room override for {ttl} seconds."
+                )
+            else:
+                ttl = int(self.config.master_unlock_ttl_seconds)
+                msg = (
+                    f"Unlocked for {self.config.master_name} for {ttl // 60} minutes."
+                    if ttl >= 120
+                    else f"Unlocked for {self.config.master_name} for {ttl} seconds."
+                )
+            return BrainResponse(
+                spoken_text=format_for_speak(msg),
+                route="MASTER_UNLOCKED",
+                source="system",
+                model="master_guard",
+                metadata={
+                    "ephemeral_no_history": True,
+                    "presence_state": new_verdict.state,
+                    "room_override_active": new_verdict.room_override_active,
+                    "history_scope": "master",
+                },
+            )
+
+        # Pop challenge before replay so it can never be double-executed.
+        self._password_challenge = None
+        new_verdict = self.master_guard.evaluate()
+        if not use_one_shot:
+            self._notify_if_timed_authorized(new_verdict)
+        try:
+            replayed = self._dispatch_authorized(
+                chal.prompt,
+                source=chal.source,
+                image_b64=chal.image_b64,
+                visual_context=chal.visual_context,
+                history=master_history,
+                offline_mode=chal.offline_mode,
+                now=now,
+                others_present=eff_allow_others or new_verdict.others_present,
+            )
+        finally:
+            if use_one_shot:
+                self.master_guard.consume_one_shot()
+
+        meta = dict(replayed.metadata)
+        meta["replayed"] = True
+        meta["replayed_prompt"] = chal.prompt
+        meta["ephemeral_no_history"] = False
+        meta["history_scope"] = "master"
+        meta["room_override_active"] = eff_allow_others
+        meta["one_shot_override"] = use_one_shot
+        return BrainResponse(
+            spoken_text=replayed.spoken_text,
+            route=replayed.route,
+            source=replayed.source,
+            model=replayed.model,
+            actions=replayed.actions,
+            conflicts=replayed.conflicts,
+            confirmation_required=replayed.confirmation_required,
+            blocked_reasons=replayed.blocked_reasons,
+            fallback_used=replayed.fallback_used,
+            metadata=meta,
+        )
 
     def resolve_confirmation(self, decision: str) -> BrainResponse | None:
         """Resolve an active PrivacyFirewall confirmation prompt if user replies locally/cloud."""
@@ -294,10 +602,11 @@ class SplitBrainRouter:
         image_b64: str | None = None,
         visual_context: str | None = None,
         history: list[dict[str, str]] | None = None,
+        guest_history: list[dict[str, str]] | None = None,
         offline_mode: bool = False,
         now: datetime | None = None,
     ) -> BrainResponse:
-        """Route a user or sensor input strictly enforcing air-gap privacy rules."""
+        """Route user/sensor input enforcing MasterGuard, Strict Guest Mode & air-gap."""
         text = (raw_text or "").strip()
         if not text and not image_b64:
             return BrainResponse(
@@ -307,6 +616,118 @@ class SplitBrainRouter:
                 model="none",
             )
 
+        guard_match = _GUARD_CMD_RE.match(text)
+        if guard_match:
+            cmd = guard_match.group(1).lower()
+            arg = (guard_match.group(2) or "").strip()
+            if cmd == "lock":
+                self.master_guard.lock()
+                self._pending = None
+                self._password_challenge = None
+                self._last_authorized = False
+                return BrainResponse(
+                    spoken_text="Locked. Confidential info is protected.",
+                    route="MASTER_LOCKED",
+                    source="system",
+                    model="master_guard",
+                    metadata={"ephemeral_no_history": True, "history_scope": "guest"},
+                )
+            if cmd == "whoami":
+                verdict = self.master_guard.evaluate()
+                return BrainResponse(
+                    spoken_text=format_for_speak(
+                        f"Current identity status is {verdict.active_label}."
+                    ),
+                    route="IDENTITY_STATUS",
+                    source="system",
+                    model="master_guard",
+                    metadata={
+                        "ephemeral_no_history": True,
+                        "presence_state": verdict.state,
+                        "is_master_authorized": verdict.is_master_authorized,
+                        "history_scope": "master" if verdict.is_master_authorized else "guest",
+                    },
+                )
+            # /unlock <pw> or /password <pw>
+            if not arg:
+                verdict = self.master_guard.evaluate()
+                return BrainResponse(
+                    spoken_text="Please provide your owner password after unlock.",
+                    route="PASSWORD_REQUIRED",
+                    source="firewall",
+                    model="master_guard",
+                    confirmation_required=True,
+                    metadata={
+                        "password_challenge": True,
+                        "others_present": verdict.others_present,
+                        "presence_state": verdict.state,
+                        "ephemeral_no_history": True,
+                        "history_scope": "guest",
+                    },
+                )
+            return self.unlock_and_replay(arg, master_history=history, now=now)
+
+        active_chal = self._get_active_challenge()
+        if active_chal is not None:
+            if _CHALLENGE_CANCEL_RE.match(text):
+                self._password_challenge = None
+                return BrainResponse(
+                    spoken_text="Cancelled. Confidential info remains locked.",
+                    route="PASSWORD_CANCELLED",
+                    source="firewall",
+                    model="master_guard",
+                    metadata={"ephemeral_no_history": True, "history_scope": "guest"},
+                )
+            if source == "text" and not text.startswith("/"):
+                return self.unlock_and_replay(text, master_history=history, now=now)
+
+        verdict = self.master_guard.evaluate()
+        if not verdict.is_master_authorized:
+            self._pending = None
+            self._last_authorized = False
+            return self._handle_locked_input(
+                text,
+                verdict=verdict,
+                source=source,
+                image_b64=image_b64,
+                visual_context=visual_context,
+                guest_history=guest_history,
+                offline_mode=offline_mode,
+                now=now,
+            )
+
+        self._notify_if_timed_authorized(verdict)
+        try:
+            resp = self._dispatch_authorized(
+                text,
+                source=source,
+                image_b64=image_b64,
+                visual_context=visual_context,
+                history=history,
+                offline_mode=offline_mode,
+                now=now,
+                others_present=verdict.others_present,
+            )
+        finally:
+            if verdict.state == "master_room_override_once":
+                self.master_guard.consume_one_shot()
+        meta = dict(resp.metadata)
+        meta.setdefault("history_scope", "master")
+        resp.metadata = meta
+        return resp
+
+    def _dispatch_authorized(
+        self,
+        text: str,
+        *,
+        source: str = "text",
+        image_b64: str | None = None,
+        visual_context: str | None = None,
+        history: list[dict[str, str]] | None = None,
+        offline_mode: bool = False,
+        now: datetime | None = None,
+        others_present: bool = False,
+    ) -> BrainResponse:
         confirmed = self.resolve_confirmation(text)
         if confirmed is not None:
             return confirmed
@@ -323,6 +744,7 @@ class SplitBrainRouter:
                 image_b64=image_b64,
                 visual_context=visual_context,
                 history=history,
+                others_present=others_present,
                 now=now,
             )
         if prefix == "ask":
@@ -341,6 +763,7 @@ class SplitBrainRouter:
                 image_b64=image_b64,
                 visual_context=visual_context,
                 history=history,
+                others_present=others_present,
                 now=now,
             )
 
@@ -352,7 +775,151 @@ class SplitBrainRouter:
             visual_context=visual_context,
             history=history,
             offline_mode=offline_mode,
+            others_present=others_present,
             now=now,
+        )
+
+    def _handle_locked_input(
+        self,
+        text: str,
+        *,
+        verdict: PresenceVerdict,
+        source: str,
+        image_b64: str | None,
+        visual_context: str | None,
+        guest_history: list[dict[str, str]] | None,
+        offline_mode: bool,
+        now: datetime | None,
+    ) -> BrainResponse:
+        prefix, body = parse_manual_prefix(text)
+        if prefix in ("remind", "save", "local"):
+            return self._issue_password_challenge(
+                prompt=text,
+                source=source,
+                image_b64=image_b64,
+                visual_context=visual_context,
+                offline_mode=offline_mode,
+                verdict=verdict,
+            )
+
+        if _WHO_VISIBLE_RE.search(text) and not image_b64:
+            if verdict.present_known_names:
+                names = ", ".join(verdict.present_known_names)
+                msg = f"I can see {names} right now."
+            elif verdict.unknown_faces_count > 0:
+                msg = f"I see {verdict.unknown_faces_count} unrecognized person right now."
+            elif verdict.state in ("vision_offline", "vision_stale"):
+                msg = "Vision is currently off, so I cannot see who is there."
+            else:
+                msg = "I do not see any recognized faces right now."
+            return BrainResponse(
+                spoken_text=format_for_speak(msg),
+                route="GUEST_PRESENCE_READ",
+                source="local",
+                model="master_guard",
+                metadata={"history_scope": "guest", "presence_state": verdict.state},
+            )
+
+        target_text = body if prefix == "ask" else text
+        if self._matches_confidential_for_guest(
+            target_text,
+            source=source,
+            has_image=bool(image_b64),
+            has_visual_context=False,
+        ):
+            return self._issue_password_challenge(
+                prompt=text,
+                source=source,
+                image_b64=image_b64,
+                visual_context=visual_context,
+                offline_mode=offline_mode,
+                verdict=verdict,
+            )
+
+        if prefix == "ask":
+            if offline_mode:
+                return self._run_guest_local(
+                    body, verdict=verdict, guest_history=guest_history, now=now
+                )
+            resp = self._execute_cloud(body, route="CLOUD_GEMINI")
+            resp.metadata = {**resp.metadata, "history_scope": "guest"}
+            return resp
+
+        if _GREETING_RE.match(text):
+            if verdict.present_known_names and len(verdict.present_known_names) == 1:
+                msg = (
+                    f"Hi {verdict.present_known_names[0]}! I am in guest mode right now. "
+                    f"I can help with general questions, while personal info stays locked for {self.config.master_name}."
+                )
+            else:
+                msg = (
+                    "Hello! I am in guest mode right now. "
+                    f"I can answer general questions, while personal info stays locked for {self.config.master_name}."
+                )
+            return BrainResponse(
+                spoken_text=format_for_speak(msg),
+                route="GUEST_GREETING",
+                source="local",
+                model="master_guard",
+                metadata={"history_scope": "guest"},
+            )
+
+        try:
+            extraction = self.local_clerk.extract_intent_and_actions(text, now=now)
+        except Exception:
+            if not offline_mode and self.cloud_thinker.is_configured():
+                resp = self._execute_cloud(text, route="CLOUD_GEMINI")
+                resp.metadata = {**resp.metadata, "history_scope": "guest"}
+                return resp
+            return self._run_guest_local(
+                text, verdict=verdict, guest_history=guest_history, now=now
+            )
+
+        if extraction.route in ("LOCAL_REMINDER", "LOCAL_MEMORY_WRITE"):
+            return self._issue_password_challenge(
+                prompt=text,
+                source=source,
+                image_b64=image_b64,
+                visual_context=visual_context,
+                offline_mode=offline_mode,
+                verdict=verdict,
+            )
+        if extraction.route == "CLOUD_GEMINI" and not offline_mode:
+            resp = self._execute_cloud(text, route="CLOUD_GEMINI")
+            resp.metadata = {**resp.metadata, "history_scope": "guest"}
+            return resp
+        return self._run_guest_local(
+            text, verdict=verdict, guest_history=guest_history, now=now
+        )
+
+    def _run_guest_local(
+        self,
+        prompt: str,
+        *,
+        verdict: PresenceVerdict,
+        guest_history: list[dict[str, str]] | None = None,
+        now: datetime | None = None,
+    ) -> BrainResponse:
+        try:
+            answer = self.local_clerk.answer_guest(
+                prompt,
+                master_name=self.config.master_name,
+                guest_names=verdict.present_known_names,
+                history=guest_history,
+                now=now,
+            )
+            spoken = format_for_speak(answer)
+        except Exception:
+            spoken = (
+                "I am in guest mode and cannot access personal information without "
+                f"{self.config.master_name}'s password."
+            )
+        return BrainResponse(
+            spoken_text=spoken or "I can only help with general questions in guest mode.",
+            route="GUEST_LOCAL_CHAT",
+            source="local",
+            model=self.config.local_model,
+            metadata={"history_scope": "guest", "presence_state": verdict.state},
         )
 
     def _handle_greeting(
@@ -364,7 +931,12 @@ class SplitBrainRouter:
     ) -> BrainResponse:
         """Fast-path pure greetings without running embedding or extraction."""
         try:
-            reply = self.local_clerk.answer_local(text, history=history, now=now)
+            reply = self.local_clerk.answer_local(
+                text,
+                history=history,
+                master_name=self.config.master_name,
+                now=now,
+            )
             spoken = format_for_speak(reply)
         except Exception:
             spoken = "Hello! How can I help you today?"
@@ -382,6 +954,7 @@ class SplitBrainRouter:
         visual_context: str | None = None,
         history: list[dict[str, str]] | None = None,
         offline_mode: bool = False,
+        others_present: bool = False,
         now: datetime | None = None,
     ) -> BrainResponse:
         try:
@@ -411,6 +984,7 @@ class SplitBrainRouter:
             visual_context=visual_context,
             history=history,
             search_keywords=getattr(extraction, "search_keywords", None),
+            others_present=others_present,
             now=now,
         )
 
@@ -630,6 +1204,7 @@ class SplitBrainRouter:
         visual_context: str | None = None,
         history: list[dict[str, str]] | None = None,
         search_keywords: str | None = None,
+        others_present: bool = False,
         now: datetime | None = None,
     ) -> BrainResponse:
         clean_kw = (search_keywords or "").strip()
@@ -646,6 +1221,8 @@ class SplitBrainRouter:
                 visual_context=visual_context,
                 image_b64=image_b64,
                 history=history,
+                master_name=self.config.master_name,
+                others_present=others_present,
                 now=now,
             )
             spoken = format_for_speak(answer)

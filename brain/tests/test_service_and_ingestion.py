@@ -35,6 +35,7 @@ def _make_config(tmp_path: Path) -> BrainConfig:
         token_path=tmp_path / "missing_token.json",
         gemini_api_key="dummy-key",
         enable_toast_notifications=True,
+        master_guard_enabled=False,
     )
 
 

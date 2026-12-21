@@ -94,6 +94,15 @@ class BrainConfig:
     service_host: str = "127.0.0.1"
     service_port: int = 8001
 
+    master_guard_enabled: bool = True
+    master_name: str = "Hardik"
+    master_face_label: str = "Hardik"
+    master_password_hash: str = ""
+    master_unlock_ttl_seconds: int = 300
+    master_room_override_ttl_seconds: int = 120
+    master_block_multi_person: bool = True
+    master_min_face_similarity: float = 0.0
+
     def ensure_directories(self) -> None:
         """Create required local runtime directories (DB parent, inbox, processed)."""
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -127,6 +136,57 @@ def load_config(
 
     num_ctx = int(os.getenv("DHATRI_NUM_CTX") or shared.get("num_ctx") or 2048)
     keep_alive = str(os.getenv("DHATRI_KEEP_ALIVE") or shared.get("keep_alive") or "2m")
+
+    def _env_bool(env_key: str, cfg_key: str, default: bool) -> bool:
+        raw_env = os.getenv(env_key)
+        if raw_env is not None:
+            return raw_env.strip().lower() not in ("0", "false", "no", "off")
+        if cfg_key in shared and shared[cfg_key] is not None:
+            return bool(shared[cfg_key])
+        return default
+
+    master_name = (
+        os.getenv("DHATRI_MASTER_NAME")
+        or str(shared.get("master_name") or "")
+        or "Hardik"
+    ).strip()
+    master_face_label = (
+        os.getenv("DHATRI_MASTER_FACE_LABEL")
+        or str(shared.get("master_face_label") or "")
+        or master_name
+    ).strip()
+    master_password_hash = (
+        os.getenv("DHATRI_MASTER_PASSWORD_HASH")
+        if os.getenv("DHATRI_MASTER_PASSWORD_HASH") is not None
+        else str(shared.get("master_password_hash") or "")
+    ).strip()
+    master_unlock_ttl = max(
+        30,
+        int(
+            os.getenv("DHATRI_MASTER_UNLOCK_TTL_SEC")
+            or shared.get("master_unlock_ttl_seconds")
+            or 300
+        ),
+    )
+    master_room_ttl = max(
+        30,
+        int(
+            os.getenv("DHATRI_MASTER_ROOM_OVERRIDE_TTL_SEC")
+            or shared.get("master_room_override_ttl_seconds")
+            or 120
+        ),
+    )
+    master_min_sim = max(
+        0.0,
+        min(
+            1.0,
+            float(
+                os.getenv("DHATRI_MASTER_MIN_FACE_SIM")
+                if os.getenv("DHATRI_MASTER_MIN_FACE_SIM") is not None
+                else shared.get("master_min_face_similarity", 0.0) or 0.0
+            ),
+        ),
+    )
 
     cfg = BrainConfig(
         project_root=PROJECT_ROOT,
@@ -171,6 +231,16 @@ def load_config(
         ),
         service_host=os.getenv("DHATRI_BRAIN_HOST", "127.0.0.1"),
         service_port=int(os.getenv("DHATRI_BRAIN_PORT", "8001")),
+        master_guard_enabled=_env_bool("DHATRI_MASTER_GUARD", "master_guard_enabled", True),
+        master_name=master_name,
+        master_face_label=master_face_label,
+        master_password_hash=master_password_hash,
+        master_unlock_ttl_seconds=master_unlock_ttl,
+        master_room_override_ttl_seconds=master_room_ttl,
+        master_block_multi_person=_env_bool(
+            "DHATRI_MASTER_BLOCK_MULTI_PERSON", "master_block_multi_person", True
+        ),
+        master_min_face_similarity=master_min_sim,
     )
     cfg.ensure_directories()
     return cfg
