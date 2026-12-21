@@ -96,7 +96,7 @@ def print_gpu_diagnostics(gpu_info: Dict[str, Any]) -> None:
             else "[--] CPU only (PyTorch CUDA unavailable)"
         )
         print(f"|  Object Det : {yolo_status:<47}|")
-        print(f"|  Face Recog : {'[OK] SCRFD-10GF + ArcFace-R50 (ONNX CPU)':<47}|")
+        print(f"|  Face Recog : {'[OK] SCRFD + LVFace-B / AdaFace / ArcFace (ONNX)':<47}|")
         print(f"+{divider}+\n")
     except (UnicodeEncodeError, UnicodeDecodeError):
         print(
@@ -124,15 +124,35 @@ FACE_MATCH_TOLERANCE = 0.6  # Legacy compatibility constant
 
 ACTIVE_VISION_CONFIG: Dict[str, Any] = {
     "camera_index": 0,
+    "camera_backend": "auto",
     "capture_width": 1280,
     "capture_height": 720,
+    "display_width": 1280,
+    "display_height": 720,
+    "target_fps": 30,
+    "mirror_feed": True,
+    "fit_mode": "contain",
+    "display_enhance": "none",
+    "overlay_style": "hud",
     "inference_frame_skip": INFERENCE_EVERY_N_FRAMES,
+    "adaptive_frame_skip": True,
     "yolo_model": "yoloe-26m-seg.pt",
     "yolo_conf_threshold": 0.45,
     "yolo_imgsz": 640,
     "open_vocab_classes": list(DEFAULT_OPEN_VOCAB_CLASSES),
-    "face_similarity_threshold": 0.40,
+    "face_model": "auto",
+    "secondary_face_model": "auto",
+    "face_det_model": "det_10g.onnx",
+    "face_execution_provider": "auto",
+    "face_enable_fiqa": True,
+    "face_enable_headpose": True,
+    "face_enable_liveness": False,
+    "face_liveness_threshold": 0.50,
+    "face_live_flip_tta": False,
+    "face_similarity_threshold": None,
     "face_match_tolerance": FACE_MATCH_TOLERANCE,
+    "api_host": "127.0.0.1",
+    "api_port": 8000,
 }
 
 os.makedirs(MODELS_DIR, exist_ok=True)
@@ -164,6 +184,10 @@ _worker_diagnostics: Dict[str, Any] = {
     "status": "stopped",
     "status_message": "",
     "camera_resolution": (0, 0),
+    "camera_backend": "none",
+    "camera_fourcc": "",
+    "capture_fps": 0.0,
+    "display_fps": 0.0,
     "yolo_model": ACTIVE_VISION_CONFIG["yolo_model"],
     "yolo_device": str(SAFE_DEVICE),
     "yolo_fp16": SAFE_DEVICE != "cpu",
@@ -180,7 +204,7 @@ _worker_diagnostics: Dict[str, Any] = {
 }
 
 shutdown_event = threading.Event()
-display_queue: queue.Queue = queue.Queue(maxsize=2)
+display_queue: queue.Queue = queue.Queue(maxsize=1)
 inference_queue: queue.Queue = queue.Queue(maxsize=1)
 _raw_frame_lock = threading.Lock()
 _latest_raw_frame: Optional[np.ndarray] = None
@@ -245,10 +269,17 @@ class BoxDisplaySmoother:
             if best_idx >= 0:
                 used.add(best_idx)
                 pbox = self._active_boxes[best_idx]["box"]
-                merged = [0.75 * r + 0.25 * p for r, p in zip(rbox, pbox)]
+                merged = [0.82 * r + 0.18 * p for r, p in zip(rbox, pbox)]
             else:
                 merged = rbox
-            blended.append({"box": merged, "label": raw["label"], "color": raw["color"]})
+            blended.append(
+                {
+                    "box": merged,
+                    "label": raw["label"],
+                    "color": raw["color"],
+                    "kind": raw.get("kind", "object"),
+                }
+            )
         return blended
 
     def _shift_with_optical_flow(
@@ -296,7 +327,9 @@ class BoxDisplaySmoother:
             dxy = deltas[s_idx:e_idx][v_mask]
             dx = float(np.median(dxy[:, 0]))
             dy = float(np.median(dxy[:, 1]))
-            if abs(dx) > self.max_shift_px or abs(dy) > self.max_shift_px:
+            # Scale max allowed optical-flow step with frame width so fast head turns stay locked
+            eff_max_shift = max(self.max_shift_px, 0.045 * float(w))
+            if abs(dx) > eff_max_shift or abs(dy) > eff_max_shift:
                 continue
             if abs(dx) < 0.35 and abs(dy) < 0.35:
                 continue
@@ -323,11 +356,9 @@ class BoxDisplaySmoother:
                 self._last_seq = annotation_seq
                 return []
 
-            curr_gray = cv2.resize(
-                cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY),
-                (sw, sh),
-                interpolation=cv2.INTER_AREA,
-            )
+            # Resize BGR before grayscale conversion to avoid full-720p cvtColor 30x/sec
+            small_bgr = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_NEAREST)
+            curr_gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
 
             if annotation_seq != self._last_seq:
                 self._active_boxes = self._blend_authoritative(raw_boxes)
@@ -345,6 +376,7 @@ class BoxDisplaySmoother:
                     "box": [int(round(v)) for v in item["box"]],
                     "label": item["label"],
                     "color": item["color"],
+                    "kind": item.get("kind", "object"),
                 }
                 for item in self._active_boxes
             ]
@@ -518,35 +550,81 @@ def update_vision_config(
     face_similarity_threshold: Optional[float] = None,
     capture_width: Optional[int] = None,
     capture_height: Optional[int] = None,
+    display_width: Optional[int] = None,
+    display_height: Optional[int] = None,
+    target_fps: Optional[int] = None,
+    adaptive_frame_skip: Optional[bool] = None,
+    face_model: Optional[str] = None,
+    secondary_face_model: Optional[str] = None,
+    face_det_model: Optional[str] = None,
+    face_execution_provider: Optional[str] = None,
+    face_enable_fiqa: Optional[bool] = None,
+    face_enable_headpose: Optional[bool] = None,
+    face_enable_liveness: Optional[bool] = None,
+    face_liveness_threshold: Optional[float] = None,
+    face_live_flip_tta: Optional[bool] = None,
+    camera_backend: Optional[str] = None,
+    mirror_feed: Optional[bool] = None,
+    fit_mode: Optional[str] = None,
+    display_enhance: Optional[str] = None,
+    overlay_style: Optional[str] = None,
+    api_host: Optional[str] = None,
+    api_port: Optional[int] = None,
 ) -> None:
     """Dynamically update vision parameters; propagates immediately to active engines."""
-    if camera_index is not None:
-        ACTIVE_VISION_CONFIG["camera_index"] = int(camera_index)
-    if frame_skip is not None:
-        ACTIVE_VISION_CONFIG["inference_frame_skip"] = max(1, int(frame_skip))
-    if yolo_model is not None:
-        ACTIVE_VISION_CONFIG["yolo_model"] = str(yolo_model)
-    if yolo_conf_threshold is not None:
-        ACTIVE_VISION_CONFIG["yolo_conf_threshold"] = float(
-            np.clip(float(yolo_conf_threshold), 0.20, 0.90)
-        )
-    if yolo_imgsz is not None:
-        ACTIVE_VISION_CONFIG["yolo_imgsz"] = max(320, int(yolo_imgsz))
-    if open_vocab_classes is not None:
-        ACTIVE_VISION_CONFIG["open_vocab_classes"] = sanitize_open_vocab_classes(
-            open_vocab_classes
-        )
-    if capture_width is not None:
-        ACTIVE_VISION_CONFIG["capture_width"] = max(320, int(capture_width))
-    if capture_height is not None:
-        ACTIVE_VISION_CONFIG["capture_height"] = max(240, int(capture_height))
-
-    if face_similarity_threshold is not None:
-        ACTIVE_VISION_CONFIG["face_similarity_threshold"] = float(
-            np.clip(float(face_similarity_threshold), 0.25, 0.70)
-        )
-    if face_tolerance is not None:
-        ACTIVE_VISION_CONFIG["face_match_tolerance"] = float(face_tolerance)
+    simple_updates: Dict[str, Any] = {
+        "camera_index": int(camera_index) if camera_index is not None else None,
+        "camera_backend": str(camera_backend) if camera_backend is not None else None,
+        "mirror_feed": bool(mirror_feed) if mirror_feed is not None else None,
+        "fit_mode": str(fit_mode) if fit_mode is not None else None,
+        "display_enhance": str(display_enhance) if display_enhance is not None else None,
+        "overlay_style": str(overlay_style) if overlay_style is not None else None,
+        "inference_frame_skip": max(1, int(frame_skip)) if frame_skip is not None else None,
+        "yolo_model": str(yolo_model) if yolo_model is not None else None,
+        "yolo_conf_threshold": (
+            float(np.clip(float(yolo_conf_threshold), 0.20, 0.90))
+            if yolo_conf_threshold is not None
+            else None
+        ),
+        "yolo_imgsz": max(320, int(yolo_imgsz)) if yolo_imgsz is not None else None,
+        "open_vocab_classes": (
+            sanitize_open_vocab_classes(open_vocab_classes)
+            if open_vocab_classes is not None
+            else None
+        ),
+        "capture_width": max(320, int(capture_width)) if capture_width is not None else None,
+        "capture_height": max(240, int(capture_height)) if capture_height is not None else None,
+        "display_width": max(320, int(display_width)) if display_width is not None else None,
+        "display_height": max(240, int(display_height)) if display_height is not None else None,
+        "target_fps": max(10, int(target_fps)) if target_fps is not None else None,
+        "adaptive_frame_skip": bool(adaptive_frame_skip) if adaptive_frame_skip is not None else None,
+        "face_model": str(face_model) if face_model is not None else None,
+        "secondary_face_model": str(secondary_face_model) if secondary_face_model is not None else None,
+        "face_det_model": str(face_det_model) if face_det_model is not None else None,
+        "face_execution_provider": (
+            str(face_execution_provider) if face_execution_provider is not None else None
+        ),
+        "face_enable_fiqa": bool(face_enable_fiqa) if face_enable_fiqa is not None else None,
+        "face_enable_headpose": bool(face_enable_headpose) if face_enable_headpose is not None else None,
+        "face_enable_liveness": bool(face_enable_liveness) if face_enable_liveness is not None else None,
+        "face_liveness_threshold": (
+            float(np.clip(float(face_liveness_threshold), 0.20, 0.90))
+            if face_liveness_threshold is not None
+            else None
+        ),
+        "face_live_flip_tta": bool(face_live_flip_tta) if face_live_flip_tta is not None else None,
+        "face_similarity_threshold": (
+            float(np.clip(float(face_similarity_threshold), 0.25, 0.70))
+            if face_similarity_threshold is not None
+            else None
+        ),
+        "face_match_tolerance": float(face_tolerance) if face_tolerance is not None else None,
+        "api_host": str(api_host) if api_host is not None else None,
+        "api_port": int(api_port) if api_port is not None else None,
+    }
+    for key, val in simple_updates.items():
+        if val is not None:
+            ACTIVE_VISION_CONFIG[key] = val
 
     if _object_detector is not None:
         _object_detector.update_config(
@@ -562,16 +640,46 @@ def update_vision_config(
             _worker_diagnostics["open_vocab"] = _object_detector.is_yoloe
             _worker_diagnostics["open_vocab_count"] = len(_object_detector.open_vocab_classes)
     if _face_engine is not None:
-        if face_similarity_threshold is not None:
-            _face_engine.update_config(
-                similarity_threshold=ACTIVE_VISION_CONFIG["face_similarity_threshold"]
-            )
-        elif face_tolerance is not None:
-            _face_engine.update_config(legacy_tolerance=float(face_tolerance))
+        _face_engine.update_config(
+            similarity_threshold=(
+                ACTIVE_VISION_CONFIG["face_similarity_threshold"]
+                if face_similarity_threshold is not None
+                else None
+            ),
+            legacy_tolerance=(
+                float(face_tolerance)
+                if (face_similarity_threshold is None and face_tolerance is not None)
+                else None
+            ),
+            enable_liveness=face_enable_liveness,
+            liveness_threshold=face_liveness_threshold,
+            live_flip_tta=face_live_flip_tta,
+        )
 
 
-def load_models(force_reload_yolo: bool = False) -> bool:
-    """Load YOLO26/YOLOE-26 object detector and SCRFD+ArcFace face engine into memory."""
+def _build_face_engine() -> FaceEngine:
+    fe = FaceEngine(
+        models_dir=MODELS_DIR,
+        known_faces_dir=KNOWN_FACES_DIR,
+        unknown_faces_dir=UNKNOWN_FACES_DIR,
+        db_path=VISION_DB_PATH,
+        similarity_threshold=ACTIVE_VISION_CONFIG.get("face_similarity_threshold"),
+        face_model=ACTIVE_VISION_CONFIG.get("face_model", "auto"),
+        secondary_face_model=ACTIVE_VISION_CONFIG.get("secondary_face_model", "auto"),
+        det_model=ACTIVE_VISION_CONFIG.get("face_det_model", "det_10g.onnx"),
+        execution_provider=ACTIVE_VISION_CONFIG.get("face_execution_provider", "auto"),
+        enable_fiqa=bool(ACTIVE_VISION_CONFIG.get("face_enable_fiqa", True)),
+        enable_headpose=bool(ACTIVE_VISION_CONFIG.get("face_enable_headpose", True)),
+        enable_liveness=bool(ACTIVE_VISION_CONFIG.get("face_enable_liveness", False)),
+        liveness_threshold=float(ACTIVE_VISION_CONFIG.get("face_liveness_threshold", 0.50)),
+        live_flip_tta=bool(ACTIVE_VISION_CONFIG.get("face_live_flip_tta", False)),
+    )
+    fe.load()
+    return fe
+
+
+def load_models(force_reload_yolo: bool = False, force_reload_face: bool = False) -> bool:
+    """Load YOLO26/YOLOE-26 object detector and pluggable SCRFD+Face engine into memory."""
     global _object_detector, _face_engine, _models_loaded
 
     with _models_lock:
@@ -584,6 +692,7 @@ def load_models(force_reload_yolo: bool = False) -> bool:
             and _object_detector is not None
             and _face_engine is not None
             and not force_reload_yolo
+            and not force_reload_face
             and _object_detector.preferred_model == preferred_yolo
         ):
             if _object_detector.is_yoloe and _object_detector.open_vocab_classes != desired_vocab:
@@ -615,15 +724,10 @@ def load_models(force_reload_yolo: bool = False) -> bool:
                     f"open_vocab={detector.is_yoloe})"
                 )
 
-            if _face_engine is None:
-                fe = FaceEngine(
-                    models_dir=MODELS_DIR,
-                    known_faces_dir=KNOWN_FACES_DIR,
-                    unknown_faces_dir=UNKNOWN_FACES_DIR,
-                    db_path=VISION_DB_PATH,
-                    similarity_threshold=ACTIVE_VISION_CONFIG["face_similarity_threshold"],
-                )
-                fe.load()
+            if _face_engine is None or force_reload_face:
+                if _face_engine is not None:
+                    _face_engine.close()
+                fe = _build_face_engine()
                 _face_engine = fe
                 print(f"[Dhatri Vision] Face Engine ready: {fe.backend_name}")
 
@@ -661,23 +765,38 @@ def _sync_face_diagnostics(fe: FaceEngine) -> Dict[str, int]:
 
 
 def get_or_load_face_engine() -> FaceEngine:
-    """Return active FaceEngine or initialize CPU SCRFD+ArcFace on demand (0 MB GPU VRAM)."""
+    """Return active FaceEngine or initialize CPU/OpenVINO face engine on demand."""
     global _face_engine
     if _face_engine is not None:
         return _face_engine
     with _models_lock:
         if _face_engine is None:
-            fe = FaceEngine(
-                models_dir=MODELS_DIR,
-                known_faces_dir=KNOWN_FACES_DIR,
-                unknown_faces_dir=UNKNOWN_FACES_DIR,
-                db_path=VISION_DB_PATH,
-                similarity_threshold=ACTIVE_VISION_CONFIG["face_similarity_threshold"],
-            )
-            fe.load()
+            fe = _build_face_engine()
             _face_engine = fe
             _sync_face_diagnostics(fe)
         return _face_engine
+
+
+def list_unknown_face_clusters(sim_threshold: float = 0.52) -> List[Dict[str, Any]]:
+    fe = get_or_load_face_engine()
+    return fe.list_unknown_clusters(sim_threshold=sim_threshold)
+
+
+def promote_unknown_cluster(
+    person_name: str, cluster_paths: Sequence[str], max_pick: int = 5
+) -> Dict[str, Any]:
+    fe = get_or_load_face_engine()
+    promoted, failures = fe.promote_unknown_cluster(
+        person_name, cluster_paths, max_pick=max_pick
+    )
+    counts = _sync_face_diagnostics(fe)
+    return {"promoted": promoted, "failures": failures, **counts}
+
+
+def list_face_models() -> List[Dict[str, Any]]:
+    from vision_microservice.face_backends import list_available_face_models
+
+    return list_available_face_models(os.path.join(MODELS_DIR, "face"))
 
 
 def is_vision_active() -> bool:
@@ -790,64 +909,58 @@ def start_workers(
         try:
             from config_manager import config
 
-            cam = (
-                camera_index
-                if camera_index is not None
-                else config.get("vision", "camera_index", 0)
-            )
-            skip = (
-                frame_skip
-                if frame_skip is not None
-                else config.get("vision", "inference_frame_skip", 4)
-            )
-            tol = (
-                face_tolerance
-                if face_tolerance is not None
-                else config.get("vision", "face_match_tolerance", 0.6)
-            )
-            yolo_model = overrides.get(
-                "yolo_model", config.get("vision", "yolo_model", "yoloe-26m-seg.pt")
-            )
-            yolo_conf = overrides.get(
-                "yolo_conf_threshold", config.get("vision", "yolo_conf_threshold", 0.45)
-            )
-            yolo_imgsz = overrides.get(
-                "yolo_imgsz", config.get("vision", "yolo_imgsz", 640)
-            )
-            open_vocab_classes = overrides.get(
-                "open_vocab_classes", config.get("vision", "open_vocab_classes", [])
-            )
-            face_sim = overrides.get(
-                "face_similarity_threshold",
-                config.get("vision", "face_similarity_threshold", 0.40),
-            )
-            cap_w = overrides.get(
-                "capture_width", config.get("vision", "capture_width", 1280)
-            )
-            cap_h = overrides.get(
-                "capture_height", config.get("vision", "capture_height", 720)
-            )
+            def _cfg(key: str, default: Any) -> Any:
+                return overrides.get(key, config.get("vision", key, default))
+
+            cam = camera_index if camera_index is not None else config.get("vision", "camera_index", 0)
+            skip = frame_skip if frame_skip is not None else config.get("vision", "inference_frame_skip", 4)
+            tol = face_tolerance if face_tolerance is not None else config.get("vision", "face_match_tolerance", 0.6)
+            cfg_kwargs: Dict[str, Any] = {
+                "yolo_model": _cfg("yolo_model", "yoloe-26m-seg.pt"),
+                "yolo_conf_threshold": _cfg("yolo_conf_threshold", 0.45),
+                "yolo_imgsz": _cfg("yolo_imgsz", 640),
+                "open_vocab_classes": _cfg("open_vocab_classes", []),
+                "face_similarity_threshold": _cfg("face_similarity_threshold", None),
+                "capture_width": _cfg("capture_width", 1280),
+                "capture_height": _cfg("capture_height", 720),
+                "display_width": _cfg("display_width", 1280),
+                "display_height": _cfg("display_height", 720),
+                "target_fps": _cfg("target_fps", 30),
+                "camera_backend": _cfg("camera_backend", "auto"),
+                "mirror_feed": _cfg("mirror_feed", True),
+                "fit_mode": _cfg("fit_mode", "contain"),
+                "display_enhance": _cfg("display_enhance", "none"),
+                "overlay_style": _cfg("overlay_style", "hud"),
+                "adaptive_frame_skip": _cfg("adaptive_frame_skip", True),
+                "face_model": _cfg("face_model", "auto"),
+                "secondary_face_model": _cfg("secondary_face_model", "auto"),
+                "face_det_model": _cfg("face_det_model", "det_10g.onnx"),
+                "face_execution_provider": _cfg("face_execution_provider", "auto"),
+                "face_enable_fiqa": _cfg("face_enable_fiqa", True),
+                "face_enable_headpose": _cfg("face_enable_headpose", True),
+                "face_enable_liveness": _cfg("face_enable_liveness", False),
+                "face_liveness_threshold": _cfg("face_liveness_threshold", 0.50),
+                "face_live_flip_tta": _cfg("face_live_flip_tta", False),
+                "api_host": _cfg("api_host", "127.0.0.1"),
+                "api_port": _cfg("api_port", 8000),
+            }
         except Exception:
             cam, skip, tol = 0, 4, 0.6
-            yolo_model = overrides.get("yolo_model", "yoloe-26m-seg.pt")
-            yolo_conf = overrides.get("yolo_conf_threshold", 0.45)
-            yolo_imgsz = overrides.get("yolo_imgsz", 640)
-            open_vocab_classes = overrides.get("open_vocab_classes", [])
-            face_sim = overrides.get("face_similarity_threshold", 0.40)
-            cap_w = overrides.get("capture_width", 1280)
-            cap_h = overrides.get("capture_height", 720)
+            cfg_kwargs = {
+                "yolo_model": overrides.get("yolo_model", "yoloe-26m-seg.pt"),
+                "yolo_conf_threshold": overrides.get("yolo_conf_threshold", 0.45),
+                "yolo_imgsz": overrides.get("yolo_imgsz", 640),
+                "open_vocab_classes": overrides.get("open_vocab_classes", []),
+                "face_similarity_threshold": overrides.get("face_similarity_threshold", None),
+                "capture_width": overrides.get("capture_width", 1280),
+                "capture_height": overrides.get("capture_height", 720),
+            }
 
         update_vision_config(
             camera_index=cam,
             frame_skip=skip,
             face_tolerance=tol if face_tolerance is not None else None,
-            yolo_model=yolo_model,
-            yolo_conf_threshold=yolo_conf,
-            yolo_imgsz=yolo_imgsz,
-            open_vocab_classes=open_vocab_classes,
-            face_similarity_threshold=face_sim,
-            capture_width=cap_w,
-            capture_height=cap_h,
+            **cfg_kwargs,
         )
 
         _clear_queue(display_queue)
@@ -886,15 +999,19 @@ def stop_workers() -> None:
 
 
 def camera_thread() -> None:
-    """Capture aspect-preserved frames continuously with automatic recovery."""
+    """Capture aspect-preserved frames continuously with MSMF-first auto negotiation."""
     cam_id = ACTIVE_VISION_CONFIG.get("camera_index", 0)
     cap_w = ACTIVE_VISION_CONFIG.get("capture_width", 1280)
     cap_h = ACTIVE_VISION_CONFIG.get("capture_height", 720)
+    target_fps = ACTIVE_VISION_CONFIG.get("target_fps", 30)
+    cam_backend = ACTIVE_VISION_CONFIG.get("camera_backend", "auto")
 
     cam_mgr = CameraManager(
         camera_index=cam_id,
         target_width=cap_w,
         target_height=cap_h,
+        target_fps=target_fps,
+        backend=cam_backend,
         status_callback=_emit_worker_status,
     )
 
@@ -904,34 +1021,52 @@ def camera_thread() -> None:
 
     with _state_lock:
         _worker_diagnostics["camera_resolution"] = cam_mgr.actual_resolution
+        _worker_diagnostics["camera_backend"] = cam_mgr.active_backend
+        _worker_diagnostics["camera_fourcc"] = cam_mgr.actual_fourcc
 
     frame_count = 0
+    prev_tiny_gray: Optional[np.ndarray] = None
     while not shutdown_event.is_set():
-        ok, frame = cam_mgr.read_frame()
-        if not ok or frame is None:
+        ok, packet = cam_mgr.read_frame_packet()
+        if not ok or packet is None:
             if cam_mgr.needs_reconnect():
                 if not cam_mgr.reconnect(shutdown_event=shutdown_event):
                     shutdown_event.set()
                     break
                 with _state_lock:
                     _worker_diagnostics["camera_resolution"] = cam_mgr.actual_resolution
+                    _worker_diagnostics["camera_backend"] = cam_mgr.active_backend
+                    _worker_diagnostics["camera_fourcc"] = cam_mgr.actual_fourcc
             else:
-                time.sleep(0.01)
+                time.sleep(0.005)
             continue
 
+        frame = packet["frame"]
         frame_count += 1
         with _state_lock:
             _worker_diagnostics["camera_resolution"] = cam_mgr.actual_resolution
+            _worker_diagnostics["capture_fps"] = round(float(cam_mgr.capture_fps), 1)
 
         with _raw_frame_lock:
             global _latest_raw_frame
             _latest_raw_frame = frame
 
-        skip = ACTIVE_VISION_CONFIG.get("inference_frame_skip", INFERENCE_EVERY_N_FRAMES)
-        if frame_count % skip == 0:
-            _put_latest(inference_queue, frame.copy())
+        skip = int(ACTIVE_VISION_CONFIG.get("inference_frame_skip", INFERENCE_EVERY_N_FRAMES))
+        if ACTIVE_VISION_CONFIG.get("adaptive_frame_skip", True):
+            tiny = cv2.cvtColor(
+                cv2.resize(frame, (80, 45), interpolation=cv2.INTER_NEAREST),
+                cv2.COLOR_BGR2GRAY,
+            )
+            if prev_tiny_gray is not None:
+                motion = float(np.mean(cv2.absdiff(tiny, prev_tiny_gray)))
+                if motion < 1.8:
+                    skip = max(skip, skip * 2)
+            prev_tiny_gray = tiny
 
-        _put_latest(display_queue, frame.copy())
+        if frame_count % max(1, skip) == 0:
+            _put_latest(inference_queue, frame)
+
+        _put_latest(display_queue, packet)
 
     cam_mgr.close()
     print("[Dhatri Vision] Camera capture thread terminated.")
@@ -949,24 +1084,38 @@ def _build_annotations(
                 "box": [x1, y1, x2, y2],
                 "label": f"{obj.class_name.capitalize()} ({int(round(obj.confidence * 100))}%)",
                 "color": (255, 150, 0),
+                "kind": "object",
             }
         )
     for face in faces:
         x1, y1, x2, y2 = face.box
-        if face.is_known:
+        if not getattr(face, "is_live", True):
+            annotations.append(
+                {
+                    "box": [x1, y1, x2, y2],
+                    "label": "Spoof Warning",
+                    "color": (0, 140, 255),
+                    "kind": "spoof",
+                }
+            )
+        elif face.is_known:
             annotations.append(
                 {
                     "box": [x1, y1, x2, y2],
                     "label": f"{face.name} ({face.confidence}%)",
                     "color": (0, 220, 100),
+                    "kind": "known",
                 }
             )
         else:
+            cid = getattr(face, "unknown_cluster_id", None)
+            lbl = f"Unknown #{cid}" if cid else "Unknown Face"
             annotations.append(
                 {
                     "box": [x1, y1, x2, y2],
-                    "label": "Unknown Face",
+                    "label": lbl,
                     "color": (0, 0, 255),
+                    "kind": "unknown",
                 }
             )
     return annotations
@@ -1039,26 +1188,27 @@ def inference_worker() -> None:
                 res = _object_detector.detect(enhanced)  # type: ignore[union-attr]
                 return res, (time.perf_counter() - t0) * 1000.0
 
-            def _run_faces() -> tuple[List[Any], float]:
+            def _run_face_detect() -> tuple[Any, float]:
                 t0 = time.perf_counter()
-                res = _face_engine.process_frame(enhanced, raw_bgr=frame)  # type: ignore[union-attr]
-                return res, (time.perf_counter() - t0) * 1000.0
+                dets, kpss = _face_engine.detect_full_frame(enhanced)  # type: ignore[union-attr]
+                return (dets, kpss), (time.perf_counter() - t0) * 1000.0
 
             fut_obj = executor.submit(_run_objects)
-            fut_face = executor.submit(_run_faces)
+            fut_fdet = executor.submit(_run_face_detect)
             objects, obj_ms = fut_obj.result()
-            faces, face_ms = fut_face.result()
+            pre_dets, fdet_ms = fut_fdet.result()
 
-            # Zero-cost distant-face fallback: only triggers when full-frame SCRFD found 0 faces
-            # despite YOLO detecting a person.
-            if not faces:
-                person_boxes = [obj.box for obj in objects if obj.class_name == "person"]
-                if person_boxes:
-                    t_roi = time.perf_counter()
-                    faces = _face_engine.process_frame(
-                        enhanced, raw_bgr=frame, person_boxes=person_boxes
-                    )
-                    face_ms += (time.perf_counter() - t_roi) * 1000.0
+            # Single-pass face processing: reuses full-frame SCRFD and adds ROI fallback
+            # only for person boxes without a face (no double SCRFD or double track-aging).
+            t_frec = time.perf_counter()
+            person_boxes = [obj.box for obj in objects if obj.class_name == "person"]
+            faces = _face_engine.process_frame(
+                enhanced,
+                raw_bgr=frame,
+                person_boxes=person_boxes,
+                precomputed_dets=pre_dets,
+            )
+            face_ms = fdet_ms + (time.perf_counter() - t_frec) * 1000.0
 
             total_ms = (time.perf_counter() - t_start) * 1000.0
             now_perf = time.perf_counter()
@@ -1095,10 +1245,11 @@ def inference_worker() -> None:
             face_details: List[Dict[str, Any]] = []
             unknown_faces_count = 0
             for face in faces:
-                if face.is_known:
+                is_live = bool(getattr(face, "is_live", True))
+                if face.is_known and is_live:
                     if face.name not in recognized_faces:
                         recognized_faces.append(face.name)
-                else:
+                elif is_live:
                     unknown_faces_count += 1
                 f_zone, f_prox = _zone_and_proximity(face.box, fw, fh, is_person=True)
                 face_details.append(
@@ -1106,9 +1257,19 @@ def inference_worker() -> None:
                         "name": face.name,
                         "confidence": face.confidence,
                         "similarity": round(face.similarity, 3),
-                        "is_known": face.is_known,
+                        "is_known": bool(face.is_known and is_live),
                         "zone": f_zone,
                         "proximity": f_prox,
+                        "track_id": getattr(face, "track_id", None),
+                        "quality": round(float(getattr(face, "quality_score", 0.0)), 3),
+                        "pose_yaw": getattr(face, "pose_yaw", None),
+                        "pose_pitch": getattr(face, "pose_pitch", None),
+                        "pose_bucket": getattr(face, "pose_bucket", "frontal"),
+                        "is_live": is_live,
+                        "liveness_score": round(float(getattr(face, "liveness_score", 1.0)), 3),
+                        "is_ambiguous": bool(getattr(face, "is_ambiguous", False)),
+                        "unknown_cluster_id": getattr(face, "unknown_cluster_id", None),
+                        "model_id": getattr(face, "model_id", "arcface_w600k_r50"),
                     }
                 )
 
@@ -1167,8 +1328,15 @@ def inference_worker() -> None:
 app = FastAPI(title="Vision Microservice API")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
+    allow_origins=[
+        "http://127.0.0.1",
+        "http://localhost",
+        "http://127.0.0.1:8000",
+        "http://localhost:8000",
+        "http://127.0.0.1:8001",
+        "http://localhost:8001",
+    ],
+    allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
 
@@ -1228,11 +1396,27 @@ async def api_list_faces():
     return JSONResponse(
         {
             "people": [
-                {"name": p["name"], "photos": p["count"], "templates": p["templates"]}
+                {
+                    "name": p["name"],
+                    "photos": p["count"],
+                    "templates": p["templates"],
+                    "avg_face_px": p.get("avg_face_px", 0),
+                    "weak_profile": p.get("weak_profile", False),
+                }
                 for p in people
             ]
         }
     )
+
+
+@app.get("/face_models")
+async def api_face_models():
+    return JSONResponse({"models": list_face_models()})
+
+
+@app.get("/unknown_clusters")
+async def api_unknown_clusters():
+    return JSONResponse({"clusters": list_unknown_face_clusters()})
 
 
 @app.post("/set_classes")
@@ -1242,8 +1426,10 @@ async def api_set_classes(payload: Dict[str, Any] = Body(...)):
 
 
 def run_fastapi() -> None:
-    print("[Dhatri Vision] Starting FastAPI server on http://0.0.0.0:8000 ...")
-    cfg = uvicorn.Config(app, host="0.0.0.0", port=8000, log_level="info")
+    host = str(ACTIVE_VISION_CONFIG.get("api_host", "127.0.0.1"))
+    port = int(ACTIVE_VISION_CONFIG.get("api_port", 8000))
+    print(f"[Dhatri Vision] Starting FastAPI server on http://{host}:{port} ...")
+    cfg = uvicorn.Config(app, host=host, port=port, log_level="info")
     server = uvicorn.Server(cfg)
     server.run()
 
@@ -1298,19 +1484,68 @@ def draw_annotations(frame: np.ndarray, annotations: List[Dict[str, Any]]) -> np
     return frame
 
 
-def get_annotated_frame(timeout: float = 0.1) -> Optional[np.ndarray]:
-    """Pop latest frame from display_queue and draw smooth interpolated boxes."""
+def apply_display_enhancement(frame: np.ndarray, mode: str = "none") -> np.ndarray:
+    """Apply optional display-only polish without ever mutating AI inference frames."""
+    key = str(mode or "none").strip().lower()
+    if frame is None or frame.size == 0 or key == "none":
+        return frame
+    if key == "crisp":
+        blurred = cv2.GaussianBlur(frame, (0, 0), sigmaX=1.0)
+        return cv2.addWeighted(frame, 1.32, blurred, -0.32, 0)
+    if key == "low_light":
+        return preprocess_for_inference(frame)
+    return frame
+
+
+def report_display_fps(fps: float) -> None:
+    """Update live playback FPS telemetry separately from AI inference rate."""
+    with _state_lock:
+        _worker_diagnostics["display_fps"] = round(max(0.0, float(fps)), 1)
+
+
+def get_display_packet(timeout: float = 0.1) -> Optional[Dict[str, Any]]:
+    """Pop newest raw display frame + smoothed vector annotations (zero OpenCV draw/copy)."""
     try:
-        frame = display_queue.get(timeout=timeout)
+        item = display_queue.get(timeout=timeout)
     except queue.Empty:
         return None
+
+    if isinstance(item, dict):
+        frame = item["frame"]
+        seq = int(item.get("seq", 0))
+        cap_fps = float(item.get("capture_fps", 0.0))
+        res = item.get("resolution", (frame.shape[1], frame.shape[0]))
+    else:
+        frame = item
+        seq = 0
+        cap_fps = 0.0
+        res = (frame.shape[1], frame.shape[0])
 
     with shared_annotations["lock"]:
         boxes_to_draw = list(shared_annotations["boxes"])
         ann_seq = int(shared_annotations.get("seq", 0))
 
     smoothed = _box_smoother.update(frame, boxes_to_draw, ann_seq)
-    return draw_annotations(frame, smoothed)
+    with _state_lock:
+        inf_fps = float(_worker_diagnostics.get("effective_fps", 0.0))
+        backend = str(_worker_diagnostics.get("camera_backend", "none"))
+    return {
+        "frame": frame,
+        "annotations": smoothed,
+        "seq": seq,
+        "capture_fps": cap_fps,
+        "inference_fps": inf_fps,
+        "resolution": res,
+        "backend": backend,
+    }
+
+
+def get_annotated_frame(timeout: float = 0.1) -> Optional[np.ndarray]:
+    """Pop latest frame from display_queue and draw smooth interpolated boxes."""
+    packet = get_display_packet(timeout=timeout)
+    if packet is None:
+        return None
+    return draw_annotations(packet["frame"].copy(), packet["annotations"])
 
 
 def main_gui_loop() -> None:

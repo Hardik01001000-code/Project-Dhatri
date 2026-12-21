@@ -62,6 +62,12 @@ class TestObjectEngine(unittest.TestCase):
         self.assertEqual(len(out5), 1)
         self.assertEqual(out5[0].class_name, "laptop")
 
+        # ByteTrack stage-2 rescues confirmed track across brief low-confidence dip
+        out6 = trk.update([ObjectDetection("laptop", 0.35, (16, 12, 306, 252))])
+        self.assertEqual(len(out6), 1)
+        self.assertEqual(out6[0].class_name, "laptop")
+        self.assertEqual(out6[0].track_id, out5[0].track_id)
+
     def test_sanitize_open_vocab_classes_and_model_detection(self):
         self.assertTrue(is_yoloe_model("yoloe-26m-seg.pt"))
         self.assertTrue(is_yoloe_model("path/to/YOLOE-26s-seg.pt"))

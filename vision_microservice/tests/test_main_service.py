@@ -125,6 +125,7 @@ class TestMainVisionServiceIntegration(unittest.TestCase):
                 open_vocab_classes=prev.get("open_vocab_classes"),
                 face_similarity_threshold=prev["face_similarity_threshold"],
             )
+            vms.ACTIVE_VISION_CONFIG["face_similarity_threshold"] = prev["face_similarity_threshold"]
 
     def test_set_open_vocab_classes_and_diagnostics(self):
         prev_vocab = list(vms.ACTIVE_VISION_CONFIG.get("open_vocab_classes", []))
@@ -189,9 +190,10 @@ class TestMainVisionServiceIntegration(unittest.TestCase):
         t.start()
         try:
             # Push 2 identical frames so tracker persistence confirms immediately
-            for _ in range(2):
+            # Allow extra headroom on first-time cold embedding cache build for dual models
+            for idx in range(2):
                 vms._put_latest(vms.inference_queue, frame.copy())
-                deadline = time.time() + 15.0
+                deadline = time.time() + (60.0 if idx == 0 else 15.0)
                 while time.time() < deadline:
                     snap = vms.get_latest_broadcast_data()
                     if snap.get("status") == "running" and snap.get("recognized_faces"):
@@ -211,6 +213,44 @@ class TestMainVisionServiceIntegration(unittest.TestCase):
             vms.shutdown_event.set()
             t.join(timeout=5.0)
             vms.stop_workers()
+
+    def test_api_defaults_localhost_and_face_models_registry(self):
+        self.assertEqual(vms.ACTIVE_VISION_CONFIG.get("api_host"), "127.0.0.1")
+        models = vms.list_face_models()
+        ids = {m["model_id"] for m in models}
+        self.assertIn("arcface_w600k_r50", ids)
+        self.assertIn("lvface_b", ids)
+        self.assertIn("adaface_ir_101", ids)
+
+    def test_display_packet_zero_draw_and_display_enhancement(self):
+        frame = np.full((120, 160, 3), 50, dtype=np.uint8)
+        frame[30:90, 50:110] = 180
+        vms._clear_queue(vms.display_queue)
+        vms._put_latest(
+            vms.display_queue,
+            {"frame": frame, "seq": 42, "capture_fps": 30.2, "resolution": (160, 120)},
+        )
+        with vms.shared_annotations["lock"]:
+            vms.shared_annotations["boxes"] = [
+                {"box": [10, 10, 50, 50], "label": "Hardik (95%)", "color": (0, 220, 100), "kind": "known"}
+            ]
+            vms.shared_annotations["seq"] += 1
+
+        pkt = vms.get_display_packet(timeout=0.5)
+        self.assertIsNotNone(pkt)
+        self.assertEqual(pkt["seq"], 42)
+        self.assertAlmostEqual(pkt["capture_fps"], 30.2, places=1)
+        # Returned frame must be clean unannotated (same object/values as pushed)
+        self.assertIs(pkt["frame"], frame)
+        self.assertEqual(pkt["annotations"][0]["kind"], "known")
+
+        none_out = vms.apply_display_enhancement(frame, "none")
+        self.assertIs(none_out, frame)
+        crisp_out = vms.apply_display_enhancement(frame, "crisp")
+        self.assertEqual(crisp_out.shape, frame.shape)
+        self.assertIsNot(crisp_out, frame)
+        low_out = vms.apply_display_enhancement(np.full((64, 64, 3), 40, dtype=np.uint8), "low_light")
+        self.assertGreater(float(np.mean(low_out)), 40.0)
 
 
 if __name__ == "__main__":

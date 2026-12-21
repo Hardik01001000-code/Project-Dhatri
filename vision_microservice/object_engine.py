@@ -197,7 +197,14 @@ def preprocess_for_inference(bgr_frame: np.ndarray) -> np.ndarray:
     if bgr_frame is None or bgr_frame.size == 0:
         return bgr_frame
 
-    gray = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY)
+    # Downsample before mean luminance so 720p/1080p checks cost <0.1 ms
+    h, w = bgr_frame.shape[:2]
+    sample = (
+        cv2.resize(bgr_frame, (160, 90), interpolation=cv2.INTER_AREA)
+        if (w > 160 or h > 90)
+        else bgr_frame
+    )
+    gray = cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY)
     mean_lum = float(np.mean(gray))
     if 85.0 <= mean_lum <= 195.0:
         return bgr_frame
@@ -252,10 +259,15 @@ class _TrackedObject:
     class_name: str
     box: np.ndarray
     confidence: float
+    velocity: np.ndarray = field(default_factory=lambda: np.zeros(4, dtype=np.float32))
     hits: int = 1
     misses: int = 0
     confirmed: bool = False
     history: List[int] = field(default_factory=lambda: [1])
+
+    def predicted_box(self) -> np.ndarray:
+        """Constant-velocity predicted bounding box for occlusion recovery."""
+        return self.box + self.velocity * 0.65
 
 
 def _compute_iou(box_a: Sequence[float], box_b: Sequence[float]) -> float:
@@ -279,15 +291,16 @@ def _compute_iou(box_a: Sequence[float], box_b: Sequence[float]) -> float:
 
 
 class ObjectTracker:
-    """IoU-based multi-object tracker with EMA smoothing and N-of-M confirmation."""
+    """ByteTrack-style two-stage IoU tracker with velocity prediction & N-of-M confirmation."""
 
     def __init__(
         self,
-        iou_threshold: float = 0.30,
+        iou_threshold: float = 0.28,
         min_hits: int = 2,
         window_size: int = 3,
-        max_misses: int = 1,
+        max_misses: int = 3,
         instant_conf: float = 0.72,
+        high_conf_split: float = 0.48,
         box_ema: float = 0.65,
         conf_ema: float = 0.60,
     ) -> None:
@@ -296,6 +309,7 @@ class ObjectTracker:
         self.window_size = max(self.min_hits, int(window_size))
         self.max_misses = max(0, int(max_misses))
         self.instant_conf = float(instant_conf)
+        self.high_conf_split = float(high_conf_split)
         self.box_ema = float(box_ema)
         self.conf_ema = float(conf_ema)
         self._tracks: List[_TrackedObject] = []
@@ -305,59 +319,88 @@ class ObjectTracker:
         self._tracks.clear()
         self._next_id = 1
 
+    def _match_stage(
+        self,
+        track_indices: List[int],
+        det_indices: List[int],
+        detections: List[ObjectDetection],
+        min_iou: float,
+    ) -> List[Tuple[int, int]]:
+        if not track_indices or not det_indices:
+            return []
+        cost = np.full((len(track_indices), len(det_indices)), 1e6, dtype=np.float64)
+        for ri, ti in enumerate(track_indices):
+            pred = self._tracks[ti].predicted_box()
+            t_cls = self._tracks[ti].class_name
+            for ci, di in enumerate(det_indices):
+                det = detections[di]
+                if t_cls != det.class_name:
+                    continue
+                iou = _compute_iou(pred, det.box)
+                if iou >= min_iou:
+                    cost[ri, ci] = 1.0 - iou
+        row_ind, col_ind = linear_sum_assignment(cost)
+        pairs: List[Tuple[int, int]] = []
+        for ri, ci in zip(row_ind, col_ind):
+            if cost[ri, ci] < 1.0 - min_iou + 1e-6:
+                pairs.append((track_indices[ri], det_indices[ci]))
+        return pairs
+
+    def _apply_match(self, trk: _TrackedObject, det: ObjectDetection) -> None:
+        det_box = np.asarray(det.box, dtype=np.float32)
+        new_vel = det_box - trk.box
+        trk.velocity = 0.5 * new_vel + 0.5 * trk.velocity
+        trk.box = self.box_ema * det_box + (1.0 - self.box_ema) * trk.box
+        trk.confidence = (
+            self.conf_ema * det.confidence + (1.0 - self.conf_ema) * trk.confidence
+        )
+        trk.hits += 1
+        trk.misses = 0
+        trk.history.append(1)
+        if len(trk.history) > self.window_size:
+            trk.history.pop(0)
+        if sum(trk.history) >= self.min_hits or det.confidence >= self.instant_conf:
+            trk.confirmed = True
+
     def update(self, detections: List[ObjectDetection]) -> List[ObjectDetection]:
         if not self._tracks and not detections:
             return []
 
-        matched_track_indices = set()
-        matched_det_indices = set()
+        high_dets = [i for i, d in enumerate(detections) if d.confidence >= self.high_conf_split]
+        low_dets = [i for i, d in enumerate(detections) if d.confidence < self.high_conf_split]
+        all_tracks = list(range(len(self._tracks)))
 
-        if self._tracks and detections:
-            cost = np.full((len(self._tracks), len(detections)), 1e6, dtype=np.float64)
-            for ti, trk in enumerate(self._tracks):
-                for di, det in enumerate(detections):
-                    if trk.class_name != det.class_name:
-                        continue
-                    iou = _compute_iou(trk.box, det.box)
-                    if iou >= self.iou_threshold:
-                        cost[ti, di] = 1.0 - iou
+        matched_tracks: set[int] = set()
+        matched_dets: set[int] = set()
 
-            row_ind, col_ind = linear_sum_assignment(cost)
-            for ti, di in zip(row_ind, col_ind):
-                if cost[ti, di] >= 1.0 - self.iou_threshold + 1e-6:
-                    continue
-                matched_track_indices.add(ti)
-                matched_det_indices.add(di)
-                trk = self._tracks[ti]
-                det = detections[di]
-                det_box = np.asarray(det.box, dtype=np.float32)
-                trk.box = self.box_ema * det_box + (1.0 - self.box_ema) * trk.box
-                trk.confidence = (
-                    self.conf_ema * det.confidence + (1.0 - self.conf_ema) * trk.confidence
-                )
-                trk.hits += 1
-                trk.misses = 0
-                trk.history.append(1)
-                if len(trk.history) > self.window_size:
-                    trk.history.pop(0)
-                if sum(trk.history) >= self.min_hits or det.confidence >= self.instant_conf:
-                    trk.confirmed = True
+        # Stage 1: match all tracks with high-confidence detections
+        for ti, di in self._match_stage(all_tracks, high_dets, detections, self.iou_threshold):
+            matched_tracks.add(ti)
+            matched_dets.add(di)
+            self._apply_match(self._tracks[ti], detections[di])
 
-        # Age unmatched tracks
+        # Stage 2 (ByteTrack): rescue unmatched confirmed tracks with lower-confidence detections
+        rem_tracks = [ti for ti in all_tracks if ti not in matched_tracks and self._tracks[ti].confirmed]
+        for ti, di in self._match_stage(rem_tracks, low_dets, detections, max(0.18, self.iou_threshold - 0.10)):
+            matched_tracks.add(ti)
+            matched_dets.add(di)
+            self._apply_match(self._tracks[ti], detections[di])
+
         surviving: List[_TrackedObject] = []
         for ti, trk in enumerate(self._tracks):
-            if ti not in matched_track_indices:
+            if ti not in matched_tracks:
                 trk.misses += 1
+                trk.velocity *= 0.5
                 trk.history.append(0)
                 if len(trk.history) > self.window_size:
                     trk.history.pop(0)
             if trk.misses <= self.max_misses:
                 surviving.append(trk)
 
-        # Spawn tracks for unmatched detections
-        for di, det in enumerate(detections):
-            if di in matched_det_indices:
-                continue
+        # Spawn new tracks only from unmatched high-confidence detections (or low-conf if confirmed solo)
+        spawn_pool = [di for di in range(len(detections)) if di not in matched_dets]
+        for di in spawn_pool:
+            det = detections[di]
             confirmed = det.confidence >= self.instant_conf or self.min_hits <= 1
             surviving.append(
                 _TrackedObject(
@@ -387,7 +430,7 @@ class ObjectTracker:
                 track_id=trk.track_id,
             )
             for trk in self._tracks
-            if trk.confirmed
+            if trk.confirmed and trk.misses <= 1
         ]
 
 

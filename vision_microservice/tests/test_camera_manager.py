@@ -102,6 +102,38 @@ class TestCameraManager(unittest.TestCase):
         self.assertIn("RECOVERING", events)
         self.assertEqual(events[-1], "ONLINE")
 
+    def test_backend_order_and_packet_metadata(self):
+        import os
+
+        seen = []
+        good = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+        def _factory(idx, api=None):
+            seen.append(api)
+            return _FakeCap([good, good], opened=True)
+
+        mgr = CameraManager(camera_index=0, backend="auto", capture_factory=_factory)
+        self.assertTrue(mgr.open())
+        if os.name == "nt":
+            self.assertEqual(seen[0], cv2.CAP_MSMF)
+            self.assertEqual(mgr.active_backend, "msmf")
+            self.assertFalse(mgr.prefer_mjpg)
+
+        ok, pkt = mgr.read_frame_packet()
+        self.assertTrue(ok)
+        self.assertIsNotNone(pkt)
+        self.assertEqual(pkt["seq"], 1)
+        self.assertEqual(pkt["resolution"], (1280, 720))
+
+        # Explicit DSHOW chooses DSHOW + MJPG
+        seen.clear()
+        mgr_d = CameraManager(camera_index=0, backend="dshow", capture_factory=_factory)
+        self.assertTrue(mgr_d.open())
+        if os.name == "nt":
+            self.assertEqual(seen[0], cv2.CAP_DSHOW)
+            self.assertEqual(mgr_d.active_backend, "dshow")
+            self.assertTrue(mgr_d.prefer_mjpg)
+
 
 if __name__ == "__main__":
     unittest.main()
